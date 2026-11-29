@@ -1,0 +1,18 @@
+{
+  "name": "grabit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GrabIt — rozszerzenie Chrome (MV3) do wykrywania i pobierania strumieni wideo.",
+  "type": "module",
+  "scripts": {
+    "postinstall": "node scripts/vendor-ffmpeg.mjs",
+    "vendor": "node scripts/vendor-ffmpeg.mjs",
+    "icons": "node scripts/make-icons.mjs",
+    "test": "node --test \"tests/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@ffmpeg/core": "0.12.6",
+    "@ffmpeg/ffmpeg": "0.12.10"
+  },
+  "license": "BSD-3-Clause"
+}
