@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>GrabIt — opcje</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #1b1d21; color: #e9ecef; }
+    main { max-width: 680px; margin: 32px auto; padding: 0 16px; }
+    h1 { color: #ff922b; font-size: 22px; }
+    h2 { font-size: 15px; margin-top: 28px; }
+    section { background: #23262b; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    textarea { width: 100%; min-height: 160px; background: #2b2f36; color: #e9ecef; border: 1px solid #3d424a; border-radius: 6px; padding: 8px; font: 13px ui-monospace, Consolas, monospace; }
+    label { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+    .hint { color: #868e96; font-size: 12px; }
+    button { background: #e8590c; color: #fff; border: none; border-radius: 6px; padding: 8px 16px; cursor: pointer; font-weight: 600; }
+    #status { margin-left: 10px; color: #8ce99a; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>GrabIt — opcje</h1>
+
+    <section>
+      <h2>Wykluczone domeny</h2>
+      <p class="hint">Jedna domena w linii (np. <code>bank.pl</code>). Obejmuje też subdomeny. Na tych stronach GrabIt nie wstrzykuje hooków, nie pokazuje panelu i ignoruje ruch sieciowy.</p>
+      <textarea id="excluded" spellcheck="false"></textarea>
+    </section>
+
+    <section>
+      <h2>Tryb cichy</h2>
+      <label><input type="checkbox" id="silent"> Nie pokazuj pływającego przycisku/panelu na stronach</label>
+      <p class="hint">Wykrywanie działa dalej — licznik na ikonie rozszerzenia i lista w popupie. Panel można otworzyć ręcznie z popupu.</p>
+    </section>
+
+    <button id="save">Zapisz</button><span id="status"></span>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

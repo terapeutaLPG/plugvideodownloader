@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>GrabIt</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <b>GrabIt</b>
+    <button id="openPanel" title="Pokaż panel na stronie">Panel na stronie</button>
+  </header>
+
+  <nav>
+    <button data-tab="queue" class="active">Kolejka</button>
+    <button data-tab="streams">Ta karta</button>
+    <button data-tab="settings">Ustawienia</button>
+    <button data-tab="log">Log</button>
+  </nav>
+
+  <section id="tab-queue" class="tab active">
+    <div class="toolbar">
+      <button id="pauseAll">Wstrzymaj wszystko</button>
+      <button id="resumeAll">Wznów wszystko</button>
+      <button id="clearDone">Wyczyść zakończone</button>
+    </div>
+    <div id="jobs"></div>
+  </section>
+
+  <section id="tab-streams" class="tab">
+    <div id="streams"></div>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <form id="settingsForm">
+      <label>Równoległe segmenty <input type="number" name="concurrency" min="1" max="16"></label>
+      <label>Równoległe zadania <input type="number" name="parallelJobs" min="1" max="4"></label>
+      <label>Ponowienia segmentu <input type="number" name="maxRetries" min="0" max="20"></label>
+      <label class="wide">Szablon nazwy <input type="text" name="filenameTemplate" placeholder="{title} [{quality}] {date}"></label>
+      <p class="hint">Tokeny: {title} {quality} {date} {time} {host} {id}</p>
+      <label class="wide">Folder w Pobranych <input type="text" name="rootFolder"></label>
+      <label class="check"><input type="checkbox" name="subfolderPerDomain"> Podfolder per domena</label>
+      <label class="check"><input type="checkbox" name="sidecarJson"> Zapisuj .json z metadanymi</label>
+      <label class="check"><input type="checkbox" name="remux"> Remux TS → MP4 (ffmpeg, -c copy)</label>
+      <label>Limit remuksu (MB) <input type="number" name="remuxMaxMB" min="50"></label>
+      <label>Limit rozmiaru zadania (MB, 0 = brak) <input type="number" name="maxJobMB" min="0"></label>
+      <label>Min. rozmiar pliku (kB) <input type="number" name="minSizeKB" min="0"></label>
+      <div class="toolbar">
+        <button type="submit" class="primary">Zapisz</button>
+        <a href="#" id="openOptions">Więcej opcji…</a>
+      </div>
+      <p id="saved" class="hint"></p>
+    </form>
+  </section>
+
+  <section id="tab-log" class="tab">
+    <pre id="log"></pre>
+  </section>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
