@@ -1,0 +1,733 @@
+/**
+ * GrabIt — silnik pobierania jednego zadania (dokument offscreen).
+ *
+ * Etapy: plan (playlisty → ścieżki i segmenty) → pobieranie segmentów do OPFS
+ * (pula równoległa, retry z backoffem, Range, odszyfrowanie AES-128, odświeżanie tokenu)
+ * → składanie (muxer fMP4 / ffmpeg -c copy / zapis surowy + .m3u8).
+ * Wznowienie: segmenty już zapisane w OPFS są pomijane, więc pauza/restart nie traci postępu.
+ */
+import { isHls, isMaster, parseMaster, parseMedia, ivFor, buildLocalPlaylist } from '../lib/hls.js';
+import { parseMpd } from '../lib/dash.js';
+import { backoffDelay } from '../lib/util.js';
+import { jobDir, existingFile, openWrite, writeFile } from './opfs.js';
+import { muxFragmented, isFragmentedMp4, NotFragmentedError } from './fmp4mux.js';
+import { remuxToMp4 } from './remux.js';
+
+/** Rozmiar kawałka przy pobieraniu bezpośrednich plików przez Range. */
+const CHUNK = 8 * 1024 * 1024;
+const AUTH_STATUSES = new Set([401, 403, 410]);
+const MAX_REFRESHES = 3;
+
+export class HttpError extends Error {
+  /** @param {number} status @param {string} url */
+  constructor(status, url) { super(`HTTP ${status}`); this.name = 'HttpError'; this.status = status; this.url = url; }
+}
+
+const abortError = () => new DOMException('Przerwano', 'AbortError');
+const pad = (n) => String(n).padStart(6, '0');
+
+function extFromType(ct) {
+  const t = (ct || '').toLowerCase();
+  if (t.includes('webm')) return 'webm';
+  if (t.includes('matroska')) return 'mkv';
+  if (t.includes('quicktime')) return 'mov';
+  if (t.includes('x-flv')) return 'flv';
+  if (t.includes('mp4')) return 'mp4';
+  return null;
+}
+
+/**
+ * @typedef {Object} Track
+ * @property {string} name nazwa katalogu w OPFS
+ * @property {'video'|'audio'|'text'} type
+ * @property {'file'|'fmp4'|'mp4single'|'ts'|'aac'|'vtt'|'ttml'|'unknown'} container
+ * @property {object|null} init segment inicjujący (fMP4)
+ * @property {object[]} segments
+ * @property {string} [ext]
+ * @property {string} [label]
+ * @property {string} [lang]
+ * @property {FileSystemDirectoryHandle} [dir]
+ */
+
+export class JobRunner {
+  /**
+   * @param {object} spec opis zadania z service workera
+   * @param {object} settings ustawienia
+   * @param {{progress:(p:object)=>void, request:(m:object)=>Promise<any>, log:(level:string,msg:string,data?:object)=>void}} bridge
+   */
+  constructor(spec, settings, bridge) {
+    this.spec = { ...spec };
+    this.settings = settings;
+    this.bridge = bridge;
+    this.ctl = new AbortController();
+    this.abortReason = null;
+    this.keys = new Map();
+    this.refreshes = 0;
+    this.refreshing = null;
+    this.storedManifestUsed = false;
+    this.plan = null;
+    this.done = 0;
+    this.total = 0;
+    this.bytes = 0;
+    this.totalBytes = 0;
+    this.samples = [];
+    this.lastReport = 0;
+    this.phase = 'resolving';
+    this.notes = [];
+  }
+
+  get signal() { return this.ctl.signal; }
+
+  /** Przerywa zadanie ('pause' | 'cancel'). @param {string} reason */
+  abort(reason) {
+    this.abortReason = reason;
+    this.ctl.abort();
+  }
+
+  throwIfAborted() { if (this.signal.aborted) throw abortError(); }
+
+  /** Uśpienie przerywane pauzą. */
+  sleep(ms) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      this.signal.addEventListener('abort', () => { clearTimeout(t); reject(abortError()); }, { once: true });
+    });
+  }
+
+  /* ------------------------------ postęp ------------------------------ */
+
+  addBytes(n) {
+    this.bytes += n;
+    this.samples.push([performance.now(), n]);
+  }
+
+  report(phase, force = false) {
+    if (phase) this.phase = phase;
+    const now = performance.now();
+    if (!force && now - this.lastReport < 500) return;
+    this.lastReport = now;
+    while (this.samples.length && now - this.samples[0][0] > 5000) this.samples.shift();
+    const win = this.samples.length ? Math.max(1000, now - this.samples[0][0]) : 1000;
+    const speed = Math.round(this.samples.reduce((s, x) => s + x[1], 0) / (win / 1000));
+    this.bridge.progress({ phase: this.phase, done: this.done, total: this.total, bytes: this.bytes, totalBytes: this.totalBytes || null, speed });
+  }
+
+  /* ------------------------------ sieć ------------------------------ */
+
+  /**
+   * Pobiera tekst z ponowieniami (playlisty).
+   * @param {string} url
+   * @returns {Promise<string>}
+   */
+  async fetchText(url) {
+    for (let attempt = 0; ; attempt++) {
+      this.throwIfAborted();
+      try {
+        const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal: this.signal });
+        if (!res.ok) throw new HttpError(res.status, url);
+        return await res.text();
+      } catch (e) {
+        if (this.signal.aborted) throw abortError();
+        if (e instanceof HttpError && (AUTH_STATUSES.has(e.status) || e.status === 404)) throw e;
+        if (attempt >= Math.min(4, this.settings.maxRetries)) throw e;
+        await this.sleep(backoffDelay(attempt));
+      }
+    }
+  }
+
+  /**
+   * Sprawdza rozmiar i obsługę Range.
+   * @param {string} url
+   * @returns {Promise<{size:number|null,ranges:boolean,contentType:string|null}>}
+   */
+  async probe(url) {
+    for (let attempt = 0; ; attempt++) {
+      this.throwIfAborted();
+      try {
+        const res = await fetch(url, { headers: { Range: 'bytes=0-0' }, credentials: 'include', cache: 'no-store', signal: this.signal });
+        if (!res.ok) throw new HttpError(res.status, url);
+        const cr = res.headers.get('content-range');
+        const total = cr && /\/(\d+)$/.exec(cr);
+        const out = {
+          size: total ? Number(total[1]) : (res.status === 200 ? Number(res.headers.get('content-length') || 0) || null : null),
+          ranges: res.status === 206,
+          contentType: res.headers.get('content-type')
+        };
+        try { await res.body.cancel(); } catch (_) {}
+        return out;
+      } catch (e) {
+        if (this.signal.aborted) throw abortError();
+        if (e instanceof HttpError && AUTH_STATUSES.has(e.status)) throw e;
+        if (attempt >= Math.min(4, this.settings.maxRetries)) throw e;
+        await this.sleep(backoffDelay(attempt));
+      }
+    }
+  }
+
+  /** Dzieli zasób na kawałki Range (albo jeden segment, gdy serwer nie wspiera Range). */
+  async chunkedSegments(url) {
+    const info = await this.probe(url);
+    const segments = [];
+    if (info.ranges && info.size && info.size > CHUNK * 2) {
+      for (let off = 0, i = 0; off < info.size; off += CHUNK, i++) {
+        segments.push({ index: i, url, byterange: { offset: off, length: Math.min(CHUNK, info.size - off) }, key: null, duration: 0, chunk: true });
+      }
+    } else {
+      segments.push({ index: 0, url, byterange: null, key: null, duration: 0, whole: true });
+    }
+    return { segments, info };
+  }
+
+  /* ------------------------------ plan ------------------------------ */
+
+  /** @returns {Promise<{tracks:Track[]}>} */
+  async resolvePlan() {
+    const s = this.spec;
+    if (s.kind === 'file') {
+      const url = (s.video && s.video.url) || s.url;
+      const { segments, info } = await this.chunkedSegments(url);
+      return {
+        tracks: [{ name: 'video', type: 'video', container: 'file', init: null, segments, ext: s.ext || extFromType(info.contentType) || 'mp4', expectedSize: info.size }]
+      };
+    }
+    if (s.kind === 'hls') return this.resolveHls();
+    if (s.kind === 'dash') return this.resolveDash();
+    throw new Error('Nieznany typ zadania: ' + s.kind);
+  }
+
+  /** Tekst manifestu głównego: zapisany przy wykryciu (tylko raz) albo pobrany. */
+  async mainManifest() {
+    if (this.spec.manifestText && !this.storedManifestUsed) {
+      this.storedManifestUsed = true;
+      return this.spec.manifestText;
+    }
+    return this.fetchText(this.spec.url);
+  }
+
+  async mediaTrack(name, type, url, extra = {}) {
+    const text = await this.fetchText(url);
+    if (!isHls(text)) throw new Error(`Niepoprawna playlista ${name}`);
+    const m = parseMedia(text, url);
+    if (m.drm) throw new Error(`Ścieżka ${name} jest chroniona DRM (${m.drm}) — nie da się jej odszyfrować`);
+    if (!m.endList) this.notes.push(`Ścieżka ${name}: transmisja na żywo — pobrano bieżące okno playlisty.`);
+    const first = m.segments[0];
+    return {
+      name, type, container: type === 'text' ? 'vtt' : m.container,
+      init: first && first.map ? { url: first.map.url, byterange: first.map.byterange, key: first.map.key } : null,
+      segments: m.segments, ...extra
+    };
+  }
+
+  async resolveHls() {
+    const s = this.spec;
+    let text = null;
+    try { text = await this.mainManifest(); } catch (e) {
+      if (!(s.video && s.video.url) || e.name === 'AbortError') throw e;
+      this.bridge.log('warn', 'Playlista master niedostępna — używam zapamiętanego URL-a wariantu', { err: String(e) });
+    }
+    let videoUrl = s.video && s.video.url;
+    let audioUrl = s.audio && s.audio.url;
+    let subs = s.subtitles || [];
+    if (text && isMaster(text)) {
+      const m = parseMaster(text, s.url);
+      const want = s.video || {};
+      const v = m.variants.find((x) => x.id === want.id)
+        || m.variants.find((x) => want.label && x.label === want.label)
+        || m.variants[0];
+      if (!v) throw new Error('Playlista master bez wariantów');
+      videoUrl = v.url;
+      if (s.audio) {
+        const a = m.audio.find((x) => x.id === s.audio.id && x.url) || m.audio.find((x) => x.lang && x.lang === s.audio.lang && x.url);
+        audioUrl = a ? a.url : s.audio.url;
+      }
+      subs = subs.map((sub) => {
+        const x = m.subtitles.find((y) => y.id === sub.id);
+        return { ...sub, url: x && x.url ? x.url : sub.url };
+      });
+    } else if (text && isHls(text)) {
+      videoUrl = s.url;
+    }
+    if (!videoUrl) throw new Error('Brak URL-a playlisty wideo');
+    const tracks = [await this.mediaTrack('video', 'video', videoUrl)];
+    if (audioUrl && audioUrl !== videoUrl) tracks.push(await this.mediaTrack('audio', 'audio', audioUrl, { lang: s.audio.lang }));
+    for (const sub of subs) {
+      if (!sub.url) continue;
+      try {
+        tracks.push(await this.mediaTrack(`sub-${sub.id}`, 'text', sub.url, { label: sub.label, lang: sub.lang }));
+      } catch (e) {
+        this.notes.push(`Napisy ${sub.label}: ${e.message}`);
+      }
+    }
+    return { tracks };
+  }
+
+  async resolveDash() {
+    const s = this.spec;
+    const text = await this.mainManifest();
+    const mpd = parseMpd(text, s.url);
+    const toTrack = async (rep, name, type) => {
+      if (rep.drm) throw new Error(`Reprezentacja ${rep.label} jest chroniona DRM (${rep.drm}) — nie da się jej odszyfrować`);
+      if (rep.singleFile) {
+        const { segments } = await this.chunkedSegments(rep.segments[0].url);
+        return { name, type, container: type === 'text' ? textContainer(rep) : 'mp4single', init: null, segments, label: rep.label, lang: rep.lang };
+      }
+      return {
+        name, type,
+        container: type === 'text' ? textContainer(rep) : 'fmp4',
+        init: rep.init ? { url: rep.init.url, byterange: rep.init.byterange, key: null } : null,
+        segments: rep.segments.map((x, i) => ({ index: i, url: x.url, byterange: x.byterange, key: null, duration: x.duration, seq: i })),
+        label: rep.label, lang: rep.lang
+      };
+    };
+    const tracks = [];
+    const v = (s.video && mpd.video.find((r) => r.id === s.video.id)) || mpd.video[0];
+    if (v) tracks.push(await toTrack(v, 'video', 'video'));
+    const wantAudio = s.audio || (!v ? {} : null);
+    if (wantAudio) {
+      const a = mpd.audio.find((r) => r.id === wantAudio.id) || mpd.audio[0];
+      if (a) tracks.push(await toTrack(a, 'audio', 'audio'));
+    }
+    for (const sub of s.subtitles || []) {
+      const t = mpd.text.find((r) => r.id === sub.id);
+      if (t) tracks.push(await toTrack(t, `sub-${sub.id}`, 'text'));
+    }
+    if (!tracks.length) throw new Error('Manifest DASH bez ścieżek do pobrania');
+    if (mpd.live) this.notes.push('Transmisja DASH na żywo — pobrano segmenty dostępne w chwili startu.');
+    return { tracks };
+  }
+
+  /** Zgłasza service workerowi hosty segmentów (reguła DNR z Refererem). */
+  async reportHosts(plan) {
+    const hosts = new Set();
+    const add = (u) => { try { hosts.add(new URL(u).hostname); } catch (_) {} };
+    for (const t of plan.tracks) {
+      if (t.init) add(t.init.url);
+      if (t.init && t.init.key && t.init.key.uri) add(t.init.key.uri);
+      for (const sg of t.segments) {
+        add(sg.url);
+        if (sg.key && sg.key.uri) add(sg.key.uri);
+      }
+    }
+    await this.bridge.request({ type: 'job:hosts', jobId: this.spec.id, hosts: [...hosts] });
+  }
+
+  /* ------------------------------ AES-128 ------------------------------ */
+
+  async getKey(uri) {
+    if (!this.keys.has(uri)) {
+      const p = (async () => {
+        const res = await fetch(uri, { credentials: 'include', cache: 'no-store', signal: this.signal });
+        if (!res.ok) throw new HttpError(res.status, uri);
+        const raw = new Uint8Array(await res.arrayBuffer());
+        if (raw.length !== 16) throw new Error(`Klucz AES ma ${raw.length} B zamiast 16 (${uri})`);
+        return crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['decrypt']);
+      })();
+      p.catch(() => this.keys.delete(uri));
+      this.keys.set(uri, p);
+    }
+    return this.keys.get(uri);
+  }
+
+  /**
+   * Odszyfrowuje segment AES-128-CBC (PKCS#7) przez WebCrypto.
+   * @param {Uint8Array} buf
+   * @param {{uri:string,iv:string|null}} key
+   * @param {number} seq numer sekwencji (IV, gdy brak atrybutu)
+   */
+  async decrypt(buf, key, seq) {
+    if (!key.uri) throw new Error('EXT-X-KEY bez URI');
+    const k = await this.getKey(key.uri);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(key, seq) }, k, buf));
+  }
+
+  /* ------------------------------ segmenty ------------------------------ */
+
+  /**
+   * Pobiera jeden segment do pliku OPFS. Bez szyfrowania dane płyną strumieniowo prosto na dysk.
+   * @param {{track:Track, seg:object, name:string, isInit:boolean}} task
+   */
+  async fetchToFile(task) {
+    const { track, seg } = task;
+    const headers = {};
+    if (seg.byterange) headers.Range = `bytes=${seg.byterange.offset}-${seg.byterange.offset + seg.byterange.length - 1}`;
+    const timeoutCtl = new AbortController();
+    const timer = seg.whole ? null : setTimeout(() => timeoutCtl.abort(), 120000);
+    const signal = AbortSignal.any([this.signal, timeoutCtl.signal]);
+    let counted = 0;
+    try {
+      const res = await fetch(seg.url, { headers, credentials: 'include', cache: 'no-store', signal });
+      if (!res.ok) throw new HttpError(res.status, seg.url);
+      const key = seg.key;
+      const needsDecrypt = key && key.method === 'AES-128';
+      const rangeIgnored = seg.byterange && res.status === 200;
+      if (rangeIgnored && seg.chunk) throw new Error('Serwer przestał obsługiwać Range');
+      if (needsDecrypt || rangeIgnored) {
+        let buf = new Uint8Array(await res.arrayBuffer());
+        if (rangeIgnored) buf = buf.subarray(seg.byterange.offset, seg.byterange.offset + seg.byterange.length);
+        if (needsDecrypt) {
+          const seq = task.isInit ? ((track.segments[0] && track.segments[0].seq) || 0) : seg.seq;
+          buf = await this.decrypt(buf, key, seq);
+        }
+        await writeFile(track.dir, task.name, buf);
+        this.addBytes(buf.length);
+        counted = buf.length;
+      } else {
+        const { writable } = await openWrite(track.dir, task.name);
+        const self = this;
+        const counter = new TransformStream({
+          transform(chunk, ctl) { counted += chunk.byteLength; self.addBytes(chunk.byteLength); self.report(); ctl.enqueue(chunk); }
+        });
+        try {
+          await res.body.pipeThrough(counter).pipeTo(writable, { signal });
+        } catch (e) {
+          try { await writable.abort(); } catch (_) {}
+          throw e;
+        }
+        if (seg.byterange && res.status === 206 && counted !== seg.byterange.length) {
+          throw new Error(`Niepełny kawałek: ${counted}/${seg.byterange.length} B`);
+        }
+      }
+    } catch (e) {
+      this.bytes -= counted;
+      // Uszkodzony/niepełny plik nie może zostać uznany za gotowy przy wznowieniu.
+      await track.dir.removeEntry(task.name).catch(() => {});
+      if (timeoutCtl.signal.aborted && !this.signal.aborted) throw new Error('Przekroczono czas pobierania segmentu');
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Pobranie segmentu z ponowieniami, backoffem i odświeżaniem tokenu. */
+  async downloadTask(task) {
+    for (let attempt = 0; ; attempt++) {
+      this.throwIfAborted();
+      if (this.refreshing) await this.refreshing;
+      try {
+        await this.fetchToFile(task);
+        return;
+      } catch (e) {
+        if (this.signal.aborted) throw abortError();
+        if (e instanceof HttpError && AUTH_STATUSES.has(e.status)) {
+          await this.refreshSource(e);
+          continue;
+        }
+        if (e instanceof HttpError && e.status === 404 && attempt >= 2) throw new Error(`Segment nie istnieje (404): ${task.seg.url}`);
+        if (attempt >= this.settings.maxRetries) throw new Error(`${e.message} — po ${attempt + 1} próbach (${task.track.name}/${task.name})`);
+        this.bridge.log('warn', `Ponawiam segment ${task.track.name}/${task.name}`, { attempt: attempt + 1, err: String(e.message || e) });
+        await this.sleep(backoffDelay(attempt));
+      }
+    }
+  }
+
+  /**
+   * Odświeża źródło po 401/403/410 (jedno odświeżenie naraz, pozostałe wątki czekają).
+   * @param {HttpError} err
+   */
+  async refreshSource(err) {
+    if (!this.refreshing) {
+      this.refreshing = (async () => {
+        if (++this.refreshes > MAX_REFRESHES) throw new Error(`Dostęp zabroniony (HTTP ${err.status}) — odświeżanie tokenu nie pomogło`);
+        this.report('refreshing', true);
+        const r = await this.bridge.request({ type: 'job:refresh', jobId: this.spec.id, reason: `HTTP ${err.status}` });
+        if (!r || !r.url) throw new Error((r && r.error) || 'Nie udało się odświeżyć tokenu');
+        if (this.spec.kind === 'file') this.spec.video = { ...(this.spec.video || {}), url: r.url };
+        else { this.spec.url = r.url; this.spec.manifestText = null; }
+        const fresh = await this.resolvePlan();
+        await this.reportHosts(fresh);
+        for (const t of fresh.tracks) {
+          const old = this.plan.tracks.find((x) => x.name === t.name);
+          if (!old) continue;
+          old.segments.forEach((sg, i) => {
+            const n = t.segments[i];
+            if (n) { sg.url = n.url; sg.key = n.key; sg.byterange = n.byterange; }
+          });
+          if (old.init && t.init) { old.init.url = t.init.url; old.init.key = t.init.key; }
+        }
+        this.keys.clear();
+        this.bridge.log('info', 'Źródło odświeżone', { url: r.url });
+        this.report('downloading', true);
+      })();
+      this.refreshing.then(() => { this.refreshing = null; }, () => { this.refreshing = null; });
+    }
+    await this.refreshing;
+  }
+
+  /** Pobiera wszystkie segmenty wszystkich ścieżek pulą o zadanej równoległości. */
+  async downloadAll() {
+    const tasks = [];
+    for (const t of this.plan.tracks) {
+      t.dir = await jobDir(this.spec.id, t.name);
+      if (t.init) tasks.push({ track: t, seg: t.init, name: 'init', isInit: true });
+      t.segments.forEach((sg) => tasks.push({ track: t, seg: sg, name: pad(sg.index), isInit: false }));
+      // Znany rozmiar tylko dla zakresów bajtowych (kawałki plików, EXT-X-BYTERANGE).
+      this.totalBytes += t.segments.reduce((s, x) => s + (x.byterange ? x.byterange.length : 0), 0);
+    }
+    this.total = tasks.length;
+    const pending = [];
+    for (const task of tasks) {
+      const f = await existingFile(task.track.dir, task.name);
+      if (f) { this.done++; this.bytes += f.size; } else pending.push(task);
+    }
+    if (this.done) this.bridge.log('info', `Wznawiam: ${this.done}/${this.total} segmentów już na dysku`);
+    this.report('downloading', true);
+    let next = 0;
+    let fatal = null;
+    const worker = async () => {
+      while (next < pending.length && !fatal) {
+        const task = pending[next++];
+        try {
+          await this.downloadTask(task);
+        } catch (e) {
+          if (!fatal && e.name !== 'AbortError') { fatal = e; this.ctl.abort(); }
+          throw e;
+        }
+        this.done++;
+        this.report('downloading');
+      }
+    };
+    const n = Math.max(1, Math.min(this.settings.concurrency || 4, pending.length));
+    const results = await Promise.allSettled(Array.from({ length: n }, worker));
+    if (fatal) throw fatal;
+    const rej = results.find((r) => r.status === 'rejected');
+    if (rej) throw rej.reason;
+    this.report('assembling', true);
+  }
+
+  /* ------------------------------ składanie ------------------------------ */
+
+  /** @returns {Promise<File[]>} pliki części ścieżki w kolejności (init + segmenty) */
+  async partFiles(track) {
+    const files = [];
+    if (track.init) files.push(await (await track.dir.getFileHandle('init')).getFile());
+    for (const sg of track.segments) files.push(await (await track.dir.getFileHandle(pad(sg.index))).getFile());
+    return files;
+  }
+
+  /**
+   * Skleja części ścieżki w jeden plik OPFS (strumieniowo).
+   * @returns {Promise<{file:File, parts:{duration:number,length:number,discontinuity:boolean}[], initLength:number}>}
+   */
+  async concatTrack(track, fileName, transform) {
+    const root = await jobDir(this.spec.id);
+    const files = await this.partFiles(track);
+    const { handle, writable } = await openWrite(root, fileName);
+    const parts = [];
+    let initLength = 0;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        this.throwIfAborted();
+        const f = files[i];
+        const isInit = track.init && i === 0;
+        const data = transform ? await transform(f, i) : f;
+        await writable.write(data);
+        const len = data.size != null ? data.size : data.length;
+        if (isInit) initLength = len;
+        else {
+          const sg = track.segments[track.init ? i - 1 : i];
+          parts.push({ duration: sg.duration || 0, length: len, discontinuity: !!sg.discontinuity });
+        }
+      }
+      await writable.close();
+    } catch (e) {
+      try { await writable.abort(); } catch (_) {}
+      throw e;
+    }
+    return { file: await handle.getFile(), parts, initLength };
+  }
+
+  /** Skleja segmenty WebVTT w jeden plik (zostawia tylko pierwszy nagłówek). */
+  async concatVtt(track, fileName) {
+    let first = true;
+    return this.concatTrack(track, fileName, async (f) => {
+      let t = await f.text();
+      t = t.replace(/^﻿/, '');
+      if (!first) {
+        // Usuń nagłówek WEBVTT (+ X-TIMESTAMP-MAP itd.) do pierwszej pustej linii.
+        t = t.replace(/^WEBVTT[^\n]*\n(?:[^\n]+\n)*\n?/, '');
+      }
+      first = false;
+      return new TextEncoder().encode(t.endsWith('\n') ? t + '\n' : t + '\n\n');
+    });
+  }
+
+  /** Zapisuje wynik ffmpeg do OPFS. */
+  async saveBytes(name, bytes) {
+    const root = await jobDir(this.spec.id);
+    return writeFile(root, name, bytes);
+  }
+
+  /**
+   * Próbuje remuxu ffmpeg (z limitem rozmiaru). Zwraca plik MP4 albo null.
+   * @param {{file:File,kind:'video'|'audio'}[]} inputs
+   */
+  async tryFfmpeg(inputs) {
+    const size = inputs.reduce((s, i) => s + i.file.size, 0);
+    if (!this.settings.remux) { this.notes.push('Remux wyłączony w ustawieniach — zapisano surowe strumienie.'); return null; }
+    if (size > this.settings.remuxMaxMB * 1024 * 1024) {
+      this.notes.push(`Remux pominięty: ${Math.round(size / 1048576)} MB > limit ${this.settings.remuxMaxMB} MB (ffmpeg.wasm trzyma wynik w pamięci).`);
+      return null;
+    }
+    this.report('muxing', true);
+    try {
+      const data = await remuxToMp4(inputs, {
+        onProgress: (r) => this.bridge.progress({ phase: 'muxing', muxRatio: r })
+      });
+      const file = await this.saveBytes('out.mp4', data);
+      return file;
+    } catch (e) {
+      this.bridge.log('warn', 'Remux ffmpeg nie powiódł się — zapisuję surowe strumienie', { err: String(e.message || e) });
+      this.notes.push('ffmpeg: ' + String(e.message || e).slice(0, 300));
+      return null;
+    }
+  }
+
+  /** Tworzy pliki „do ręcznego złożenia”: surowe strumienie + lokalne .m3u8 + polecenie ffmpeg. */
+  async rawOutputs(video, audio, vExt, aExt) {
+    const base = this.spec.filenameBase || 'video';
+    const outs = [{ file: video.file, suffix: '', ext: vExt, kind: 'video' }];
+    const vName = `${base}.${vExt}`;
+    outs.push({
+      file: new File([buildLocalPlaylist(vName, video.parts, { initLength: video.initLength })], 'video.m3u8'),
+      suffix: '', ext: 'm3u8', kind: 'playlist'
+    });
+    let cmd = `ffmpeg -i "${vName}" -c copy "${base}.mp4"`;
+    if (audio) {
+      const aName = `${base}.audio.${aExt}`;
+      outs.push({ file: audio.file, suffix: '.audio', ext: aExt, kind: 'audio' });
+      outs.push({
+        file: new File([buildLocalPlaylist(aName, audio.parts, { initLength: audio.initLength })], 'audio.m3u8'),
+        suffix: '.audio', ext: 'm3u8', kind: 'playlist'
+      });
+      cmd = `ffmpeg -i "${vName}" -i "${aName}" -map 0:v -map 1:a -c copy "${base}.mp4"`;
+    }
+    const txt = [
+      'GrabIt — strumienie zapisane bez remuksu.',
+      'Złożenie do MP4 (bez utraty jakości) poleceniem:',
+      '',
+      cmd,
+      '',
+      'Pliki .m3u8 odtworzysz bezpośrednio w VLC/mpv/ffplay (odwołują się do pliku danych przez EXT-X-BYTERANGE).',
+      'Jeśli Chrome dodał do nazw sufiks " (1)", popraw nazwy w poleceniu.',
+      '',
+      ...this.notes.map((n) => '• ' + n),
+      ''
+    ].join('\r\n');
+    outs.push({ file: new File([txt], 'mux.txt'), suffix: '.mux', ext: 'txt', kind: 'script' });
+    return outs;
+  }
+
+  /** Składa wynik końcowy. @returns {Promise<object[]>} lista wyjść */
+  async assemble() {
+    const tracks = this.plan.tracks;
+    const video = tracks.find((t) => t.type === 'video') || tracks.find((t) => t.type === 'audio');
+    const audio = tracks.find((t) => t.type === 'audio' && t !== video) || null;
+    const subs = tracks.filter((t) => t.type === 'text');
+    const outputs = [];
+
+    if (video.container === 'file') {
+      const file = video.segments.length === 1 && !video.init
+        ? await (await video.dir.getFileHandle(pad(video.segments[0].index))).getFile()
+        : (await this.concatTrack(video, `out.${video.ext}`)).file;
+      outputs.push({ file, suffix: '', ext: video.ext || 'mp4', kind: 'video' });
+    } else {
+      const fmp4Like = (t) => t && (t.container === 'fmp4' || t.container === 'mp4single');
+      const audioOnly = video.type === 'audio';
+      if (fmp4Like(video) && (!audio || fmp4Like(audio))) {
+        outputs.push(...await this.assembleFmp4(video, audio, audioOnly));
+      } else {
+        outputs.push(...await this.assembleTs(video, audio, audioOnly));
+      }
+    }
+
+    for (const t of subs) {
+      try {
+        const suffix = '.' + (t.lang || t.label || t.name).replace(/[^\w.-]+/g, '_').slice(0, 24);
+        if (t.container === 'vtt') {
+          const r = await this.concatVtt(t, `${t.name}.vtt`);
+          outputs.push({ file: r.file, suffix, ext: 'vtt', kind: 'subtitle' });
+        } else {
+          const r = await this.concatTrack(t, `${t.name}.sub`);
+          const ext = t.container === 'ttml' ? 'ttml' : 'mp4';
+          outputs.push({ file: r.file, suffix: suffix + (ext === 'mp4' ? '.subs' : ''), ext, kind: 'subtitle' });
+        }
+      } catch (e) {
+        this.notes.push(`Napisy ${t.label || t.name}: ${e.message}`);
+      }
+    }
+    return outputs;
+  }
+
+  async assembleFmp4(video, audio, audioOnly) {
+    const root = await jobDir(this.spec.id);
+    // Ścieżki SegmentBase (jeden duży plik w kawałkach) najpierw sklejamy w całość.
+    const inputFor = async (t) => {
+      if (t.container === 'mp4single') {
+        const c = await this.concatTrack(t, `${t.name}.mp4`);
+        return { parts: [c.file], whole: c };
+      }
+      return { parts: await this.partFiles(t), whole: null };
+    };
+    const vIn = await inputFor(video);
+    const aIn = audio ? await inputFor(audio) : null;
+    if (!aIn && vIn.whole && !(await isFragmentedMp4(vIn.whole.file))) {
+      // Zwykły (niefragmentowany) MP4 — gotowy plik.
+      return [{ file: vIn.whole.file, suffix: '', ext: audioOnly ? 'm4a' : 'mp4', kind: 'video' }];
+    }
+    this.report('muxing', true);
+    const { handle, writable } = await openWrite(root, 'out.mp4');
+    try {
+      await muxFragmented([vIn, aIn].filter(Boolean), writable, {
+        signal: this.signal,
+        onProgress: (d, t) => this.bridge.progress({ phase: 'muxing', muxRatio: t ? d / t : 0 })
+      });
+      await writable.close();
+      return [{ file: await handle.getFile(), suffix: '', ext: audioOnly ? 'm4a' : 'mp4', kind: 'video' }];
+    } catch (e) {
+      try { await writable.abort(); } catch (_) {}
+      if (e.name === 'AbortError') throw e;
+      this.bridge.log('warn', 'Muxer fMP4 nie dał rady — próbuję ffmpeg', { err: String(e.message || e), notFragmented: e instanceof NotFragmentedError });
+      this.notes.push('Muxer fMP4: ' + String(e.message || e));
+    }
+    const v = vIn.whole || await this.concatTrack(video, `${video.name}.mp4`);
+    const a = audio ? (aIn.whole || await this.concatTrack(audio, `${audio.name}.m4a`)) : null;
+    const viaFf = await this.tryFfmpeg([{ file: v.file, kind: audioOnly ? 'audio' : 'video' }, ...(a ? [{ file: a.file, kind: 'audio' }] : [])]);
+    if (viaFf) return [{ file: viaFf, suffix: '', ext: 'mp4', kind: 'video' }];
+    return this.rawOutputs(v, a, 'mp4', 'm4a');
+  }
+
+  async assembleTs(video, audio, audioOnly) {
+    const extOf = (t) => (t.container === 'aac' ? 'aac' : t.container === 'fmp4' ? 'mp4' : 'ts');
+    const vExt = extOf(video);
+    const v = await this.concatTrack(video, `${video.name}.${vExt}`);
+    const aExt = audio ? (extOf(audio) === 'mp4' ? 'm4a' : extOf(audio)) : null;
+    const a = audio ? await this.concatTrack(audio, `${audio.name}.${aExt}`) : null;
+    const viaFf = await this.tryFfmpeg([{ file: v.file, kind: audioOnly ? 'audio' : 'video' }, ...(a ? [{ file: a.file, kind: 'audio' }] : [])]);
+    if (viaFf) return [{ file: viaFf, suffix: '', ext: audioOnly ? 'm4a' : 'mp4', kind: 'video' }];
+    return this.rawOutputs(v, a, vExt, aExt);
+  }
+
+  /* ------------------------------ przebieg ------------------------------ */
+
+  /**
+   * Wykonuje całe zadanie.
+   * @returns {Promise<{outputs:object[], notes:string[]}>}
+   */
+  async run() {
+    this.report('resolving', true);
+    this.plan = await this.resolvePlan();
+    await this.reportHosts(this.plan);
+    await this.downloadAll();
+    const outputs = await this.assemble();
+    this.report('ready', true);
+    return { outputs, notes: this.notes };
+  }
+}
+
+/** Rozpoznaje kontener napisów DASH. */
+function textContainer(rep) {
+  const s = `${rep.mimeType || ''} ${rep.codecs || ''}`.toLowerCase();
+  if (s.includes('vtt') && !s.includes('mp4')) return 'vtt';
+  if (s.includes('ttml') && !s.includes('mp4')) return 'ttml';
+  return 'unknown';
+}
