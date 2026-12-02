@@ -17,7 +17,9 @@ import { hashString } from '../lib/util.js';
  * @property {string} [thumbnail]
  * @property {number} [duration]
  * @property {Array<{id:string,label:string,url?:string,bandwidth?:number,width?:number,height?:number,codecs?:string,size?:number,audioGroup?:string,subtitlesGroup?:string}>} variants
- * @property {Array<{id:string,label:string,url?:string|null,lang?:string,groupId?:string}>} audio
+ * @property {Array<{id:string,label:string,url?:string|null,lang?:string,groupId?:string,isDefault?:boolean}>|null} audio
+ *   osobne ścieżki audio; null = brak osobnych ścieżek (audio wbudowane w wariant albo go nie ma).
+ *   Nie używamy pustej tablicy: [] jest truthy i myliło logikę wyboru w downloaderze.
  * @property {Array<{id:string,label:string,url?:string|null,lang?:string,groupId?:string}>} subtitles
  * @property {string|null} drm
  * @property {string|null} encryption
@@ -50,14 +52,15 @@ async function fromHls(det, ctx, referer) {
   if (!isHls(text)) return null;
   const draft = {
     key: 'hls:' + hashString(det.url.split('?')[0]),
-    kind: 'hls', url: det.url, referer, variants: [], audio: [], subtitles: [],
+    kind: 'hls', url: det.url, referer, variants: [], audio: null, subtitles: [],
     drm: null, encryption: null, childUrls: [], source: 'universal', manifestText: det.body ? text : null
   };
   if (isMaster(text)) {
     const m = parseMaster(text, det.url);
     draft.drm = m.drm;
     draft.variants = m.variants.map((v) => ({ ...v }));
-    draft.audio = m.audio.filter((a) => a.url).map((a) => ({ id: a.id, label: a.label, url: a.url, lang: a.lang, groupId: a.groupId, isDefault: a.isDefault }));
+    const audio = m.audio.filter((a) => a.url).map((a) => ({ id: a.id, label: a.label, url: a.url, lang: a.lang, groupId: a.groupId, isDefault: a.isDefault }));
+    draft.audio = audio.length ? audio : null;
     draft.subtitles = m.subtitles.filter((s) => s.url).map((s) => ({ id: s.id, label: s.label, url: s.url, lang: s.lang, groupId: s.groupId }));
     draft.childUrls = [...m.variants.map((v) => v.url), ...m.audio.map((a) => a.url), ...m.subtitles.map((s) => s.url)].filter(Boolean);
     const top = m.variants[0];
@@ -101,6 +104,12 @@ async function fromDash(det, ctx, referer) {
   const mpd = parseMpd(text, det.url);
   if (!mpd.video.length && !mpd.audio.length) return null;
   const sizeOf = (r) => (mpd.duration ? Math.round((r.bandwidth * mpd.duration) / 8) : undefined);
+  // Reprezentacje SegmentBase to pojedyncze pliki (np. cda.pl: wideo-only "hd….mp4" i osobne "a_….mp4").
+  // Player pobiera je zakresami Range, więc przechwycenie sieci pokazałoby je jako osobne „pliki”
+  // bez audio — oznaczamy je jako podrzędne wobec manifestu.
+  const singleFiles = [...mpd.video, ...mpd.audio]
+    .filter((r) => r.singleFile && r.segments[0] && r.segments[0].url)
+    .map((r) => r.segments[0].url);
   return {
     key: 'dash:' + hashString(det.url.split('?')[0]),
     kind: 'dash',
@@ -109,11 +118,11 @@ async function fromDash(det, ctx, referer) {
     duration: mpd.duration || undefined,
     live: mpd.live,
     variants: mpd.video.map((r) => ({ id: r.id, label: r.label, bandwidth: r.bandwidth, width: r.width, height: r.height, codecs: r.codecs, size: sizeOf(r), drm: r.drm })),
-    audio: mpd.audio.map((r) => ({ id: r.id, label: r.label, lang: r.lang, bandwidth: r.bandwidth, size: sizeOf(r) })),
+    audio: mpd.audio.length ? mpd.audio.map((r) => ({ id: r.id, label: r.label, lang: r.lang, bandwidth: r.bandwidth, size: sizeOf(r) })) : null,
     subtitles: mpd.text.map((r) => ({ id: r.id, label: r.label, lang: r.lang })),
     drm: mpd.drm,
     encryption: null,
-    childUrls: [],
+    childUrls: singleFiles,
     source: 'universal',
     manifestText: det.body ? text : null
   };
@@ -144,7 +153,7 @@ async function fromFile(det, ctx, referer) {
     url: det.url,
     referer,
     variants: [{ id: 'file', label: ext.toUpperCase(), url: det.url, size: size || undefined }],
-    audio: [],
+    audio: null,
     subtitles: [],
     drm: null,
     encryption: null,

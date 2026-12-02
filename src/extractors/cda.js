@@ -7,6 +7,24 @@
  * Wybór: najpierw czytamy DOM karty (ma sesję użytkownika, więc materiały premium
  * dostępne na koncie są widoczne), a dopiero potem pobieramy stronę embed — to najbardziej
  * odporne na zmiany layoutu strony głównej.
+ *
+ * Diagnoza (2026-12-02, publiczne filmy 19395817d2 i 2409564768, ffprobe na plikach reprezentacji):
+ *  - player_data: { id, ads, video, nextVideo, autoplay, seekTo, premium, api, user, plista, ... }.
+ *    W video NIE ma pól "audio", "drm", "manifest_dash" ani "premium" (premium jest na górnym poziomie;
+ *    DRM sygnalizują manifest_drm_proxy / manifest_drm_header / manifest_drm_pr_* / manifest_drm_apple_*).
+ *  - video.file = "" (pusty), video.quality = "auto",
+ *    qualities = { "360p":"vl", "480p":"lq", "1080p":"hd", "auto":"auto" }.
+ *  - video.manifest = DASH (.mpd, shaka-packager, profil on-demand / SegmentBase),
+ *    video.manifest_apple = HLS (.m3u8) — te same pliki przez EXT-X-BYTERANGE.
+ *  - videoGetLink dla vl/lq/hd zwraca URL .mpd (nie plik MP4!), dla "auto" — "bad param".
+ *    Stary kod traktował ten URL jako kind:'file', więc „plik" był manifestem bez audio.
+ *  - Pliki reprezentacji wideo (hd…mp4, lq…mp4, vl…mp4) są WIDEO-ONLY (jeden strumień h264) —
+ *    dotyczy wszystkich jakości. Audio to osobny plik "a_lq….mp4" (AAC 44,1 kHz, stereo),
+ *    dostępny wyłącznie jako reprezentacja audio w manifest / manifest_apple.
+ *  - HLS: jedna grupa audio z DEFAULT=NO (żadna ścieżka nie ma isDefault!).
+ * Wniosek: audio da się wziąć tylko z manifestu, więc gdy jest manifest, używamy ścieżki DASH (HLS jako zapas).
+ * Gałąź "file" zostaje dla starszych materiałów, w których video.file / videoGetLink zwracają zwykły plik MP4
+ * (te historycznie miały audio wbudowane — osobnego URL-a audio nie ma, więc audio = null).
  */
 import { buildFromDetection } from './universal.js';
 import { decodeHtmlEntities } from '../lib/util.js';
@@ -57,6 +75,18 @@ export function cdaDecryptFile(a) {
   out = out.replace('.cda.mp4', '').replace('.2cda.pl', '.cda.pl').replace('.3cda.pl', '.cda.pl');
   if (out.includes('/upstream')) return 'https://' + out.replace('/upstream', '.mp4/upstream');
   return 'https://' + out + '.mp4';
+}
+
+/**
+ * Czy URL wskazuje manifest (DASH/HLS), a nie plik wideo.
+ * @param {string} url
+ * @returns {'dash'|'hls'|null}
+ */
+export function cdaManifestKind(url) {
+  const path = String(url || '').split('?')[0].split('#')[0].toLowerCase();
+  if (path.endsWith('.mpd')) return 'dash';
+  if (path.endsWith('.m3u8')) return 'hls';
+  return null;
 }
 
 /** Szuka player_data w HTML (atrybut w apostrofach lub cudzysłowach). */
@@ -134,6 +164,8 @@ async function apiGetLink(ctx, video, quality) {
 function qualityList(video) {
   const q = video.qualities || {};
   return Object.entries(q)
+    // "auto" to adaptacja playera, a nie jakość — videoGetLink zwraca dla niej "bad param".
+    .filter(([label, code]) => code !== 'auto' && label !== 'auto')
     .map(([label, code]) => ({ label, code, height: parseInt(label, 10) || 0 }))
     .sort((a, b) => b.height - a.height);
 }
@@ -156,18 +188,31 @@ async function extract(ctx) {
   const notes = [];
   const streams = [];
 
-  const qualities = qualityList(v);
+  const hasManifest = ['manifest', 'manifest_dash', 'manifest_apple', 'manifest_hls'].some((f) => typeof v[f] === 'string' && v[f]);
+  /** URL-e manifestów zwrócone przez videoGetLink (zapas, gdy player_data ich nie podaje). */
+  const apiManifests = [];
   const variants = [];
-  for (const q of qualities) {
-    let url = null;
-    if (q.code === v.quality && v.file) url = cdaDecryptFile(v.file);
-    if (!url) {
-      try { url = await apiGetLink(ctx, v, q.code); } catch (e) { ctx.log.warn('cda: videoGetLink nie powiódł się', { q: q.label, err: String(e) }); }
+  // Gdy plik jest pusty, a manifest istnieje, videoGetLink zwraca tylko ten sam manifest z innym tokenem —
+  // nie odpytujemy wtedy API dla każdej jakości.
+  if (v.file || !hasManifest) {
+    for (const q of qualityList(v)) {
+      let url = null;
+      if (q.code === v.quality && v.file) url = cdaDecryptFile(v.file);
+      if (!url) {
+        try { url = await apiGetLink(ctx, v, q.code); } catch (e) { ctx.log.warn('cda: videoGetLink nie powiódł się', { q: q.label, err: String(e) }); }
+      }
+      if (!url) continue;
+      const mk = cdaManifestKind(url);
+      if (mk) {
+        if (!apiManifests.some((x) => x.kind === mk)) apiManifests.push({ kind: mk, url });
+        continue;
+      }
+      variants.push({ id: q.code, label: q.label, url, height: q.height || undefined });
     }
-    if (url) variants.push({ id: q.code, label: q.label, url, height: q.height || undefined });
-  }
-  if (!variants.length && v.file) {
-    variants.push({ id: v.quality || 'src', label: v.quality || 'oryginalna', url: cdaDecryptFile(v.file) });
+    if (!variants.length && v.file) {
+      const url = cdaDecryptFile(v.file);
+      if (!cdaManifestKind(url)) variants.push({ id: v.quality || 'src', label: v.quality || 'oryginalna', url });
+    }
   }
   if (variants.length) {
     // Rozmiary równolegle (Range 0-0), nie blokujemy przy błędzie.
@@ -183,7 +228,8 @@ async function extract(ctx) {
       thumbnail: v.thumb || undefined,
       duration: Number(v.duration) || undefined,
       variants,
-      audio: [],
+      // Stare pliki MP4 z cda mają audio wbudowane; osobnego URL-a audio nie znamy.
+      audio: null,
       subtitles: [],
       drm: null,
       encryption: null,
@@ -194,21 +240,34 @@ async function extract(ctx) {
     });
   }
 
-  // Nowsze materiały (zwłaszcza premium / filmy) bywają serwowane jako DASH/HLS.
+  // Materiały DASH/HLS (obecnie wszystkie publiczne): audio jest osobną reprezentacją w manifeście.
+  // DASH ma pierwszeństwo; HLS dodajemy tylko, gdy DASH się nie udał (to te same pliki — nie dublujemy pozycji).
+  const isDrm = !!(v.manifest_drm_proxy || v.manifest_drm_header || v.manifest_drm_pr_proxy || v.manifest_drm_apple_license || v.drm);
+  const candidates = [];
   for (const [field, kind] of [['manifest', 'dash'], ['manifest_dash', 'dash'], ['manifest_apple', 'hls'], ['manifest_hls', 'hls']]) {
     const murl = v[field];
-    if (!murl || typeof murl !== 'string') continue;
+    if (murl && typeof murl === 'string') candidates.push({ field, kind, url: murl.startsWith('//') ? 'https:' + murl : murl });
+  }
+  for (const m of apiManifests) candidates.push({ field: 'videoGetLink', kind: m.kind, url: m.url });
+  const got = new Set();
+  for (const c of candidates) {
+    if (got.has(c.kind) || (c.kind === 'hls' && got.has('dash'))) continue;
     try {
-      const d = await buildFromDetection({ kind, url: murl.startsWith('//') ? 'https:' + murl : murl, frameUrl: referer }, ctx);
+      const d = await buildFromDetection({ kind: c.kind, url: c.url, frameUrl: referer }, ctx);
       if (d) {
+        d.key = `cda:${v.id || id}:${c.kind}`;
         d.title = title;
         d.thumbnail = v.thumb || undefined;
+        d.duration = d.duration || Number(v.duration) || undefined;
         d.source = 'extractor:cda';
-        if (v.manifest_drm_proxy || v.manifest_drm_header || v.drm) d.drm = d.drm || 'widevine';
+        d.extractorRef = { id: v.id || id, field: c.field };
+        if (isDrm) d.drm = d.drm || 'widevine';
+        if (!d.audio) ctx.log.warn('cda: manifest bez osobnej ścieżki audio', { field: c.field });
         streams.push(d);
+        got.add(c.kind);
       }
     } catch (e) {
-      ctx.log.warn('cda: manifest nie do sparsowania', { field, err: String(e) });
+      ctx.log.warn('cda: manifest nie do sparsowania', { field: c.field, err: String(e) });
     }
   }
 
@@ -221,10 +280,12 @@ async function extract(ctx) {
 }
 
 /**
- * Odświeża wygasły link: ponowna ekstrakcja i wybór tej samej jakości.
- * @param {{variantId:string}} job
+ * Odświeża wygasły link: ponowna ekstrakcja i wybór tej samej jakości oraz tej samej ścieżki audio.
+ * Dla DASH/HLS audio pochodzi z manifestu, więc wystarcza nowy URL manifestu (audioUrl = null);
+ * dla plików zwracamy komplet { url, audioUrl }, żeby downloader nie łączył nowego wideo ze starym (wygasłym) audio.
+ * @param {{kind:string,variantId:string,audio?:{id:string,lang?:string}|null}} job
  * @param {object} ctx
- * @returns {Promise<{url:string}|null>}
+ * @returns {Promise<{url:string,audioUrl:string|null}|null>}
  */
 async function refresh(job, ctx) {
   const { streams } = await extract(ctx);
@@ -232,10 +293,15 @@ async function refresh(job, ctx) {
     if (s.kind !== job.kind) continue;
     if (s.kind === 'file') {
       const va = s.variants.find((x) => x.id === job.variantId) || s.variants[0];
-      if (va) return { url: va.url };
-    } else {
-      return { url: s.url };
+      if (!va) continue;
+      let audioUrl = null;
+      if (job.audio && s.audio) {
+        const a = s.audio.find((x) => x.id === job.audio.id) || s.audio.find((x) => job.audio.lang && x.lang === job.audio.lang);
+        audioUrl = a && a.url ? a.url : null;
+      }
+      return { url: va.url, audioUrl };
     }
+    return { url: s.url, audioUrl: null };
   }
   return null;
 }

@@ -39,7 +39,7 @@ async function runJob(spec, settings) {
   const runner = new JobRunner(spec, settings, bridgeFor(spec.id));
   runners.set(spec.id, runner);
   try {
-    const { outputs, notes } = await runner.run();
+    const { outputs, notes, audioInfo } = await runner.run();
     const urls = [];
     const list = outputs.map((o) => {
       const url = URL.createObjectURL(o.file);
@@ -48,7 +48,7 @@ async function runJob(spec, settings) {
     });
     if (notes.length) list.forEach((o, i) => { if (i === 0) o.note = notes.join(' | '); });
     blobUrls.set(spec.id, urls);
-    await toWorker({ type: 'job:outputs', jobId: spec.id, outputs: list });
+    await toWorker({ type: 'job:outputs', jobId: spec.id, outputs: list, audioInfo: audioInfo || null });
   } catch (e) {
     if (runner.abortReason === 'pause') {
       await toWorker({ type: 'job:status', jobId: spec.id, status: 'paused' });

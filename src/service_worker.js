@@ -467,13 +467,15 @@ function createJob(tabId, req) {
     return { id: uid(), status: 'error', error: `Chronione DRM (${s.drm}) — niepobieralne`, title: s.title, createdAt: Date.now(), progress: {} };
   }
   const variant = s.variants.find((v) => v.id === req.variantId) || s.variants[0];
-  let audio = req.audioId ? s.audio.find((a) => a.id === req.audioId) : null;
+  // s.audio === null oznacza brak osobnych ścieżek; req.audioId === null oznacza „domyślne".
+  const audioList = s.audio || [];
+  let audio = req.audioId ? audioList.find((a) => a.id === req.audioId) || null : null;
   if (!audio && s.kind === 'hls' && variant && variant.audioGroup) {
-    // Wariant HLS z grupą audio bez ścieżki wbudowanej — bierzemy domyślną z grupy.
-    const group = s.audio.filter((a) => a.groupId === variant.audioGroup);
+    // Wariant HLS z grupą audio bez ścieżki wbudowanej — bierzemy domyślną z grupy (albo pierwszą: cda.pl ma DEFAULT=NO).
+    const group = audioList.filter((a) => a.groupId === variant.audioGroup);
     audio = group.find((a) => a.isDefault) || group[0] || null;
   }
-  if (!audio && s.kind === 'dash' && s.audio.length) audio = s.audio[0];
+  if (!audio && (s.kind === 'dash' || s.kind === 'file') && audioList.length) audio = audioList.find((a) => a.isDefault) || audioList[0];
   const subtitles = (req.subtitleIds || []).map((id) => s.subtitles.find((x) => x.id === id)).filter(Boolean);
   const { date, time } = dateParts();
   const host = hostOf(s.pageUrl || st.pageUrl);
@@ -497,6 +499,9 @@ function createJob(tabId, req) {
     variantId: variant ? variant.id : null,
     video: variant ? { id: variant.id, url: variant.url || null, label: variant.label } : null,
     audio: audio ? { id: audio.id, url: audio.url || null, label: audio.label, lang: audio.lang } : null,
+    // Dla kind:'file' osobny plik audio (składany w offscreen z wideo, -c copy).
+    audioUrl: s.kind === 'file' && audio && audio.url ? audio.url : null,
+    audioRequested: req.audioId ? 'wybrane' : 'domyślne',
     subtitles: subtitles.map((x) => ({ id: x.id, url: x.url || null, label: x.label, lang: x.lang })),
     title: s.title,
     quality,
@@ -554,7 +559,7 @@ async function startJob(job) {
 function offscreenSpec(job) {
   return {
     id: job.id, kind: job.kind, url: job.url, manifestText: job.manifestText, referer: job.referer,
-    video: job.video, audio: job.audio, subtitles: job.subtitles, ext: job.ext, title: job.title,
+    video: job.video, audio: job.audio, audioUrl: job.audioUrl || null, subtitles: job.subtitles, ext: job.ext, title: job.title,
     duration: job.duration, filenameBase: job.filenameBase
   };
 }
@@ -623,6 +628,18 @@ async function saveOutputs(job, outputs) {
       quality: job.quality,
       video: job.video && { id: job.video.id, label: job.video.label },
       audio: job.audio && { id: job.audio.id, label: job.audio.label, lang: job.audio.lang },
+      // Skąd realnie wzięto audio w offscreen (manifest DASH/HLS, osobny plik) i czy był to wybór awaryjny.
+      audioSource: job.audioInfo
+        ? {
+          source: job.audioInfo.source,
+          id: job.audioInfo.id ?? null,
+          label: job.audioInfo.label ?? null,
+          lang: job.audioInfo.lang ?? null,
+          fallback: !!job.audioInfo.fallback,
+          requested: job.audioRequested || null,
+          verifiedInOutput: job.audioInfo.verified ?? null
+        }
+        : { source: 'brak-osobnej-ścieżki', fallback: false, requested: job.audioRequested || null },
       subtitles: job.subtitles.map((s) => ({ label: s.label, lang: s.lang })),
       duration: job.duration,
       thumbnail: job.thumbnail,
@@ -673,10 +690,11 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 /* -------------------- odświeżanie tokenów (403 / 410) -------------------- */
 
 /**
- * Próbuje uzyskać świeży URL źródła dla zadania.
+ * Próbuje uzyskać świeże URL-e źródła dla zadania (wideo/manifest + osobne audio, jeśli jest).
  * Kolejność: ekstraktor.refresh() → przeładowanie karty źródłowej w tle → nowa nieaktywna karta.
+ * Ścieżka generyczna zna tylko jeden URL, więc zwraca audioUrl = null.
  * @param {object} job
- * @returns {Promise<string|null>}
+ * @returns {Promise<{url:string,audioUrl:string|null}|null>}
  */
 async function refreshJobSource(job) {
   job.status = 'refreshing';
@@ -687,7 +705,7 @@ async function refreshJobSource(job) {
       const tab = await chrome.tabs.get(job.tabId).catch(() => null);
       const sameTab = tab && tab.url && pathOf(tab.url) === pathOf(job.pageUrl);
       const r = await ex.refresh(job, makeCtx({ tabId: sameTab ? job.tabId : null, pageUrl: job.pageUrl, pageTitle: job.title }));
-      if (r && r.url) return r.url;
+      if (r && r.url) return { url: r.url, audioUrl: r.audioUrl || null };
     } catch (e) {
       log.warn('Odświeżenie przez ekstraktor nie powiodło się', { err: String(e) });
     }
@@ -723,7 +741,7 @@ async function refreshJobSource(job) {
   // Ekstraktor strony (np. cda) zadziała po tab:hello; jego strumienie też spełniają waiter.
   const url = await waitFor;
   if (created) chrome.tabs.remove(tabId).catch(() => {});
-  return url;
+  return url ? { url, audioUrl: null } : null;
 }
 
 /* =============================================================================
@@ -774,19 +792,25 @@ async function onOffscreenMessage(msg) {
     case 'job:refresh': {
       if (!job) return { error: 'brak zadania' };
       log.warn('Token wygasł — odświeżam źródło', { id: job.id, reason: msg.reason });
-      const url = await refreshJobSource(job);
-      if (!url) {
+      const fresh = await refreshJobSource(job);
+      if (!fresh) {
         job.status = 'running';
         return { error: 'Nie udało się odświeżyć tokenu' };
       }
-      if (job.kind === 'file' && job.video) job.video.url = url;
-      else { job.url = url; job.manifestText = null; }
-      const rid = await addRefererRule([url], job.referer, 3);
+      const { url, audioUrl } = fresh;
+      if (job.kind === 'file' && job.video) {
+        job.video.url = url;
+        if (audioUrl) {
+          job.audioUrl = audioUrl;
+          if (job.audio) job.audio.url = audioUrl;
+        }
+      } else { job.url = url; job.manifestText = null; }
+      const rid = await addRefererRule([url, audioUrl].filter(Boolean), job.referer, 3);
       if (rid) job.ruleIds.push(rid);
       job.status = 'running';
       persistJobs();
-      log.info('Nowy URL źródła', { id: job.id, url });
-      return { url };
+      log.info('Nowy URL źródła', { id: job.id, url, audioUrl });
+      return { url, audioUrl };
     }
     case 'job:status':
       if (job) {
@@ -806,6 +830,7 @@ async function onOffscreenMessage(msg) {
     case 'job:outputs':
       if (job) {
         job.outputs = (msg.outputs || []).map(({ blobUrl, ...o }) => o);
+        job.audioInfo = msg.audioInfo || null;
         await saveOutputs(job, msg.outputs || []);
         pushJobsToTab(job.tabId);
       }

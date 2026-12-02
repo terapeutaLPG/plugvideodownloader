@@ -156,8 +156,9 @@
       if (jobs) this.jobs = jobs;
       for (const s of this.streams) {
         if (!this.sel.has(s.id)) {
-          const defAudio = (s.audio || []).find((a) => a.isDefault) || (s.audio || [])[0];
-          this.sel.set(s.id, { checked: false, variantId: s.variants[0] && s.variants[0].id, audioId: defAudio ? defAudio.id : null, subtitleIds: new Set() });
+          // audioId: null = „domyślne" — o konkretnej ścieżce decyduje service worker / downloader
+          // (isDefault, a gdy go brak — pierwsza ścieżka; cda.pl ma w HLS DEFAULT=NO).
+          this.sel.set(s.id, { checked: false, variantId: s.variants[0] && s.variants[0].id, audioId: null, subtitleIds: new Set() });
         }
       }
       this.render();
@@ -185,7 +186,8 @@
     renderItem(s) {
       const sel = this.sel.get(s.id);
       const variant = s.variants.find((v) => v.id === sel.variantId) || s.variants[0];
-      const audio = (s.audio || []).find((a) => a.id === sel.audioId);
+      const audioList = s.audio || [];
+      const audio = audioList.find((a) => a.id === sel.audioId) || (sel.audioId == null ? audioList.find((a) => a.isDefault) || audioList[0] : null);
       const size = ((variant && variant.size) || 0) + ((audio && audio.size) || 0);
       const kindTag = s.kind === 'file' ? (s.ext || 'plik').toUpperCase() : s.kind.toUpperCase();
       const thumb = el('div', { class: 'thumb' }, s.duration ? el('span', { text: fmtDur(s.duration) }) : null);
@@ -193,10 +195,12 @@
 
       const variantSel = el('select', { title: 'Jakość', onchange: (e) => { sel.variantId = e.target.value; this.render(); } },
         s.variants.map((v) => el('option', { value: v.id, selected: v.id === sel.variantId, text: v.label + (v.size ? ` (~${fmtBytes(v.size)})` : '') })));
-      const audioSel = (s.audio || []).length
+      // Selektor dla każdego typu strumienia z osobnymi ścieżkami (HLS, DASH i 'file' z osobnym plikiem audio).
+      // Opcja „domyślne" ma wartość '' w DOM, ale do stanu i żądania trafia jako null.
+      const audioSel = audioList.length
         ? el('select', { title: 'Ścieżka audio', onchange: (e) => { sel.audioId = e.target.value || null; this.render(); } },
-          s.kind === 'hls' ? el('option', { value: '', text: 'audio: domyślne', selected: !sel.audioId }) : null,
-          s.audio.map((a) => el('option', { value: a.id, selected: a.id === sel.audioId, text: '♪ ' + a.label })))
+          el('option', { value: '', text: 'audio: domyślne', selected: sel.audioId == null }),
+          audioList.map((a) => el('option', { value: a.id, selected: a.id === sel.audioId, text: '♪ ' + a.label })))
         : null;
       const subs = (s.subtitles || []).length
         ? el('div', { class: 'subs' }, 'Napisy:', s.subtitles.map((t) => el('label', {},
@@ -248,7 +252,7 @@
 
     requestFor(s) {
       const sel = this.sel.get(s.id);
-      return { streamId: s.id, variantId: sel.variantId, audioId: sel.audioId, subtitleIds: [...sel.subtitleIds] };
+      return { streamId: s.id, variantId: sel.variantId, audioId: sel.audioId || null, subtitleIds: [...sel.subtitleIds] };
     }
 
     /** @param {boolean} all */

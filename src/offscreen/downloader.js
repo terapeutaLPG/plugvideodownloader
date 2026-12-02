@@ -12,6 +12,7 @@ import { backoffDelay } from '../lib/util.js';
 import { jobDir, existingFile, openWrite, writeFile } from './opfs.js';
 import { muxFragmented, isFragmentedMp4, NotFragmentedError } from './fmp4mux.js';
 import { remuxToMp4 } from './remux.js';
+import { mp4Tracks } from './mp4check.js';
 
 /** Rozmiar kawałka przy pobieraniu bezpośrednich plików przez Range. */
 const CHUNK = 8 * 1024 * 1024;
@@ -74,6 +75,11 @@ export class JobRunner {
     this.lastReport = 0;
     this.phase = 'resolving';
     this.notes = [];
+    /**
+     * Skąd wzięto audio (trafia do sidecara .json).
+     * @type {{source:string,id?:string|null,label?:string|null,lang?:string|null,url?:string|null,fallback:boolean,verified?:boolean|null}|null}
+     */
+    this.audioInfo = null;
   }
 
   get signal() { return this.ctl.signal; }
@@ -85,6 +91,9 @@ export class JobRunner {
   }
 
   throwIfAborted() { if (this.signal.aborted) throw abortError(); }
+
+  /** Dodaje notatkę bez duplikatów (plan bywa wyliczany ponownie po odświeżeniu tokenu). @param {string} n */
+  addNote(n) { if (!this.notes.includes(n)) this.notes.push(n); }
 
   /** Uśpienie przerywane pauzą. */
   sleep(ms) {
@@ -186,9 +195,23 @@ export class JobRunner {
     if (s.kind === 'file') {
       const url = (s.video && s.video.url) || s.url;
       const { segments, info } = await this.chunkedSegments(url);
-      return {
-        tracks: [{ name: 'video', type: 'video', container: 'file', init: null, segments, ext: s.ext || extFromType(info.contentType) || 'mp4', expectedSize: info.size }]
-      };
+      const tracks = [{ name: 'video', type: 'video', container: 'file', init: null, segments, ext: s.ext || extFromType(info.contentType) || 'mp4', expectedSize: info.size }];
+      // Osobny plik audio (np. wideo-only + audio-only z tej samej strony) — składany w assemble().
+      const audioUrl = s.audioUrl || (s.audio && s.audio.url) || null;
+      if (audioUrl && audioUrl !== url) {
+        const a = await this.chunkedSegments(audioUrl);
+        const t = extFromType(a.info.contentType);
+        tracks.push({
+          name: 'audio', type: 'audio', container: 'file', init: null, segments: a.segments,
+          ext: !t || t === 'mp4' ? 'm4a' : t, expectedSize: a.info.size,
+          label: (s.audio && s.audio.label) || undefined, lang: (s.audio && s.audio.lang) || undefined
+        });
+        this.audioInfo = {
+          source: 'file', id: (s.audio && s.audio.id) || null, label: (s.audio && s.audio.label) || null,
+          lang: (s.audio && s.audio.lang) || null, url: audioUrl, fallback: false
+        };
+      }
+      return { tracks };
     }
     if (s.kind === 'hls') return this.resolveHls();
     if (s.kind === 'dash') return this.resolveDash();
@@ -226,7 +249,9 @@ export class JobRunner {
       this.bridge.log('warn', 'Playlista master niedostępna — używam zapamiętanego URL-a wariantu', { err: String(e) });
     }
     let videoUrl = s.video && s.video.url;
-    let audioUrl = s.audio && s.audio.url;
+    let audioUrl = (s.audio && s.audio.url) || null;
+    let audioLang = (s.audio && s.audio.lang) || undefined;
+    if (audioUrl) this.audioInfo = { source: 'hls-url-z-zadania', id: s.audio.id || null, label: s.audio.label || null, lang: audioLang || null, url: audioUrl, fallback: false };
     let subs = s.subtitles || [];
     if (text && isMaster(text)) {
       const m = parseMaster(text, s.url);
@@ -236,9 +261,18 @@ export class JobRunner {
         || m.variants[0];
       if (!v) throw new Error('Playlista master bez wariantów');
       videoUrl = v.url;
-      if (s.audio) {
-        const a = m.audio.find((x) => x.id === s.audio.id && x.url) || m.audio.find((x) => x.lang && x.lang === s.audio.lang && x.url);
-        audioUrl = a ? a.url : s.audio.url;
+      // Tylko rendycje z własną playlistą; bez URI audio jest wbudowane w wariant.
+      const withUrl = m.audio.filter((x) => x.url);
+      const inGroup = v.audioGroup ? withUrl.filter((x) => x.groupId === v.audioGroup) : withUrl;
+      // Wariant bez grupy AUDIO, ale z kodekiem audio w CODECS, ma dźwięk wbudowany — bez jawnego wyboru
+      // nie dokładamy drugiej ścieżki.
+      const muxedAudio = !v.audioGroup && /mp4a|ac-3|ec-3|opus|flac/i.test(v.codecs || '');
+      const pick = muxedAudio && !s.audio ? null : chooseAudio(inGroup.length ? inGroup : withUrl, s.audio);
+      if (pick) {
+        audioUrl = pick.track.url;
+        audioLang = pick.track.lang || undefined;
+        this.audioInfo = { source: 'hls-master', id: pick.track.id, label: pick.track.label || null, lang: pick.track.lang || null, url: audioUrl, fallback: pick.fallback };
+        if (pick.fallback) this.addNote(fallbackNote(s.audio, pick.track));
       }
       subs = subs.map((sub) => {
         const x = m.subtitles.find((y) => y.id === sub.id);
@@ -249,7 +283,8 @@ export class JobRunner {
     }
     if (!videoUrl) throw new Error('Brak URL-a playlisty wideo');
     const tracks = [await this.mediaTrack('video', 'video', videoUrl)];
-    if (audioUrl && audioUrl !== videoUrl) tracks.push(await this.mediaTrack('audio', 'audio', audioUrl, { lang: s.audio.lang }));
+    if (audioUrl && audioUrl !== videoUrl) tracks.push(await this.mediaTrack('audio', 'audio', audioUrl, { lang: audioLang }));
+    else this.audioInfo = null;
     for (const sub of subs) {
       if (!sub.url) continue;
       try {
@@ -282,10 +317,13 @@ export class JobRunner {
     const tracks = [];
     const v = (s.video && mpd.video.find((r) => r.id === s.video.id)) || mpd.video[0];
     if (v) tracks.push(await toTrack(v, 'video', 'video'));
-    const wantAudio = s.audio || (!v ? {} : null);
-    if (wantAudio) {
-      const a = mpd.audio.find((r) => r.id === wantAudio.id) || mpd.audio[0];
-      if (a) tracks.push(await toTrack(a, 'audio', 'audio'));
+    // Wybór audio jawny: najpierw żądana reprezentacja (id, potem język), inaczej domyślna/pierwsza z ostrzeżeniem.
+    // Wcześniej przy s.audio === null i istniejącym wideo audio było po cichu pomijane.
+    const pick = chooseAudio(mpd.audio, s.audio);
+    if (pick) {
+      tracks.push(await toTrack(pick.track, 'audio', 'audio'));
+      this.audioInfo = { source: 'dash-manifest', id: pick.track.id, label: pick.track.label || null, lang: pick.track.lang || null, url: null, fallback: pick.fallback };
+      if (pick.fallback) this.addNote(fallbackNote(s.audio, pick.track));
     }
     for (const sub of s.subtitles || []) {
       const t = mpd.text.find((r) => r.id === sub.id);
@@ -431,8 +469,16 @@ export class JobRunner {
         this.report('refreshing', true);
         const r = await this.bridge.request({ type: 'job:refresh', jobId: this.spec.id, reason: `HTTP ${err.status}` });
         if (!r || !r.url) throw new Error((r && r.error) || 'Nie udało się odświeżyć tokenu');
-        if (this.spec.kind === 'file') this.spec.video = { ...(this.spec.video || {}), url: r.url };
-        else { this.spec.url = r.url; this.spec.manifestText = null; }
+        if (this.spec.kind === 'file') {
+          this.spec.video = { ...(this.spec.video || {}), url: r.url };
+          // Komplet { url, audioUrl }: osobny plik audio ma własny token i wygasa razem z wideo.
+          if (r.audioUrl) {
+            this.spec.audioUrl = r.audioUrl;
+            if (this.spec.audio) this.spec.audio = { ...this.spec.audio, url: r.audioUrl };
+          } else if (this.spec.audioUrl || (this.spec.audio && this.spec.audio.url)) {
+            this.bridge.log('warn', 'Odświeżono tylko URL wideo — audio zostaje przy starym adresie');
+          }
+        } else { this.spec.url = r.url; this.spec.manifestText = null; }
         const fresh = await this.resolvePlan();
         await this.reportHosts(fresh);
         for (const t of fresh.tracks) {
@@ -582,24 +628,35 @@ export class JobRunner {
     }
   }
 
-  /** Tworzy pliki „do ręcznego złożenia”: surowe strumienie + lokalne .m3u8 + polecenie ffmpeg. */
+  /**
+   * Tworzy pliki „do ręcznego złożenia”: surowe strumienie + lokalne .m3u8 + polecenie ffmpeg.
+   * Dla zwykłych plików (bez listy części — `parts` niepodane) pomija playlisty .m3u8.
+   * @param {{file:File,parts?:object[],initLength?:number}} video
+   * @param {{file:File,parts?:object[],initLength?:number}|null} audio
+   */
   async rawOutputs(video, audio, vExt, aExt) {
     const base = this.spec.filenameBase || 'video';
     const outs = [{ file: video.file, suffix: '', ext: vExt, kind: 'video' }];
     const vName = `${base}.${vExt}`;
-    outs.push({
-      file: new File([buildLocalPlaylist(vName, video.parts, { initLength: video.initLength })], 'video.m3u8'),
-      suffix: '', ext: 'm3u8', kind: 'playlist'
-    });
-    let cmd = `ffmpeg -i "${vName}" -c copy "${base}.mp4"`;
+    if (video.parts) {
+      outs.push({
+        file: new File([buildLocalPlaylist(vName, video.parts, { initLength: video.initLength })], 'video.m3u8'),
+        suffix: '', ext: 'm3u8', kind: 'playlist'
+      });
+    }
+    // Wyjście nie może nazywać się jak wejście (wideo bywa już .mp4) — ffmpeg nadpisałby źródło.
+    const outName = vExt === 'mp4' ? `${base}.av.mp4` : `${base}.mp4`;
+    let cmd = `ffmpeg -i "${vName}" -c copy "${outName}"`;
     if (audio) {
       const aName = `${base}.audio.${aExt}`;
       outs.push({ file: audio.file, suffix: '.audio', ext: aExt, kind: 'audio' });
-      outs.push({
-        file: new File([buildLocalPlaylist(aName, audio.parts, { initLength: audio.initLength })], 'audio.m3u8'),
-        suffix: '.audio', ext: 'm3u8', kind: 'playlist'
-      });
-      cmd = `ffmpeg -i "${vName}" -i "${aName}" -map 0:v -map 1:a -c copy "${base}.mp4"`;
+      if (audio.parts) {
+        outs.push({
+          file: new File([buildLocalPlaylist(aName, audio.parts, { initLength: audio.initLength })], 'audio.m3u8'),
+          suffix: '.audio', ext: 'm3u8', kind: 'playlist'
+        });
+      }
+      cmd = `ffmpeg -i "${vName}" -i "${aName}" -map 0:v -map 1:a -c copy "${outName}"`;
     }
     const txt = [
       'GrabIt — strumienie zapisane bez remuksu.',
@@ -607,7 +664,7 @@ export class JobRunner {
       '',
       cmd,
       '',
-      'Pliki .m3u8 odtworzysz bezpośrednio w VLC/mpv/ffplay (odwołują się do pliku danych przez EXT-X-BYTERANGE).',
+      ...(video.parts ? ['Pliki .m3u8 odtworzysz bezpośrednio w VLC/mpv/ffplay (odwołują się do pliku danych przez EXT-X-BYTERANGE).'] : []),
       'Jeśli Chrome dodał do nazw sufiks " (1)", popraw nazwy w poleceniu.',
       '',
       ...this.notes.map((n) => '• ' + n),
@@ -626,10 +683,11 @@ export class JobRunner {
     const outputs = [];
 
     if (video.container === 'file') {
-      const file = video.segments.length === 1 && !video.init
-        ? await (await video.dir.getFileHandle(pad(video.segments[0].index))).getFile()
-        : (await this.concatTrack(video, `out.${video.ext}`)).file;
-      outputs.push({ file, suffix: '', ext: video.ext || 'mp4', kind: 'video' });
+      if (!audio) {
+        outputs.push({ file: await this.wholeFile(video, `out.${video.ext}`), suffix: '', ext: video.ext || 'mp4', kind: 'video' });
+      } else {
+        outputs.push(...await this.assembleFiles(video, audio));
+      }
     } else {
       const fmp4Like = (t) => t && (t.container === 'fmp4' || t.container === 'mp4single');
       const audioOnly = video.type === 'audio';
@@ -656,6 +714,84 @@ export class JobRunner {
       }
     }
     return outputs;
+  }
+
+  /**
+   * Zwraca cały plik ścieżki typu 'file' (jeden segment bez kopiowania albo sklejone kawałki Range).
+   * @param {Track} track
+   * @param {string} name nazwa pliku sklejonego w OPFS
+   * @returns {Promise<File>}
+   */
+  async wholeFile(track, name) {
+    if (track.segments.length === 1 && !track.init) return (await track.dir.getFileHandle(pad(track.segments[0].index))).getFile();
+    return (await this.concatTrack(track, name)).file;
+  }
+
+  /**
+   * Składa dwa zwykłe pliki (wideo + audio) w jeden MP4 bez reenkodowania.
+   * Kolejność: muxer fMP4 (strumieniowo do OPFS, bez limitu) → ffmpeg -c copy (-map 0:v -map 1:a, limit remuxMaxMB)
+   * → oba pliki + .mux.txt z poleceniem ffmpeg (jak rawOutputs).
+   * @param {Track} video
+   * @param {Track} audio
+   */
+  async assembleFiles(video, audio) {
+    const vExt = video.ext || 'mp4';
+    const aExt = audio.ext || 'm4a';
+    // Osobne nazwy: pojedyncze segmenty obu ścieżek nazywają się "000000", a WORKERFS w ffmpeg wymaga unikalnych nazw.
+    const vFile = new File([await this.wholeFile(video, `video.src.${vExt}`)], `video.${vExt}`);
+    const aFile = new File([await this.wholeFile(audio, `audio.src.${aExt}`)], `audio.${aExt}`);
+    const isMp4 = (ext) => ['mp4', 'm4v', 'm4a', 'mov'].includes(ext);
+    if (isMp4(vExt) && isMp4(aExt) && (await isFragmentedMp4(vFile)) && (await isFragmentedMp4(aFile))) {
+      const root = await jobDir(this.spec.id);
+      this.report('muxing', true);
+      const { handle, writable } = await openWrite(root, 'out.mp4');
+      try {
+        await muxFragmented([{ parts: [vFile] }, { parts: [aFile] }], writable, {
+          signal: this.signal,
+          onProgress: (d, t) => this.bridge.progress({ phase: 'muxing', muxRatio: t ? d / t : 0 })
+        });
+        await writable.close();
+        return [{ file: await handle.getFile(), suffix: '', ext: 'mp4', kind: 'video' }];
+      } catch (e) {
+        try { await writable.abort(); } catch (_) {}
+        if (e.name === 'AbortError') throw e;
+        this.bridge.log('warn', 'Muxer fMP4 (pliki) nie dał rady — próbuję ffmpeg', { err: String(e.message || e) });
+        this.notes.push('Muxer fMP4: ' + String(e.message || e));
+      }
+    }
+    const viaFf = await this.tryFfmpeg([{ file: vFile, kind: 'video' }, { file: aFile, kind: 'audio' }]);
+    if (viaFf) return [{ file: viaFf, suffix: '', ext: 'mp4', kind: 'video' }];
+    return this.rawOutputs({ file: vFile }, { file: aFile }, vExt, aExt);
+  }
+
+  /**
+   * Sprawdza, czy główny plik wynikowy ma trak audio (handler "soun" w moov).
+   * Wynik z wideo, bez audio, mimo że źródło audio istniało → błąd zadania zamiast cichego zapisu.
+   * @param {object[]} outputs
+   */
+  async verifyAudio(outputs) {
+    const main = outputs.find((o) => o.kind === 'video');
+    if (!main) return;
+    const hadAudio = this.plan.tracks.some((t) => t.type === 'audio') && this.plan.tracks.some((t) => t.type === 'video');
+    // Surowe wyjście: audio leży w osobnym pliku obok (z .mux.txt) — to świadomy wynik, nie błąd.
+    if (outputs.some((o) => o.kind === 'audio')) {
+      if (this.audioInfo) this.audioInfo.verified = null;
+      return;
+    }
+    if (!['mp4', 'm4a', 'm4v', 'mov'].includes(main.ext)) return;
+    let info = null;
+    try { info = await mp4Tracks(main.file); } catch (e) {
+      this.bridge.log('warn', 'Nie udało się sprawdzić traków wyniku', { err: String(e.message || e) });
+    }
+    if (!info) return;
+    if (this.audioInfo) this.audioInfo.verified = info.audio;
+    if (info.video && !info.audio) {
+      if (hadAudio) {
+        const src = this.audioInfo ? ` (źródło audio: ${this.audioInfo.source}${this.audioInfo.label ? ', ' + this.audioInfo.label : ''})` : '';
+        throw new Error('wynik bez ścieżki audio' + src);
+      }
+      this.addNote('Uwaga: wynik nie zawiera ścieżki audio — źródło nie miało osobnej ani wbudowanej ścieżki dźwiękowej.');
+    }
   }
 
   async assembleFmp4(video, audio, audioOnly) {
@@ -711,7 +847,7 @@ export class JobRunner {
 
   /**
    * Wykonuje całe zadanie.
-   * @returns {Promise<{outputs:object[], notes:string[]}>}
+   * @returns {Promise<{outputs:object[], notes:string[], audioInfo:object|null}>}
    */
   async run() {
     this.report('resolving', true);
@@ -719,9 +855,34 @@ export class JobRunner {
     await this.reportHosts(this.plan);
     await this.downloadAll();
     const outputs = await this.assemble();
+    await this.verifyAudio(outputs);
     this.report('ready', true);
-    return { outputs, notes: this.notes };
+    return { outputs, notes: this.notes, audioInfo: this.audioInfo };
   }
+}
+
+/**
+ * Wybiera ścieżkę audio: żądaną (po id, potem po języku), a gdy jej brak — domyślną (isDefault) lub pierwszą.
+ * @template {{id:string,lang?:string,isDefault?:boolean}} T
+ * @param {T[]|null|undefined} pool dostępne ścieżki
+ * @param {{id?:string,lang?:string}|null|undefined} want ścieżka z zadania (null = „domyślne")
+ * @returns {{track:T,fallback:boolean}|null} fallback = true, gdy nie trafiono w żądaną ścieżkę
+ */
+export function chooseAudio(pool, want) {
+  if (!pool || !pool.length) return null;
+  if (want) {
+    const hit = pool.find((x) => want.id != null && x.id === want.id) || pool.find((x) => want.lang && x.lang === want.lang);
+    if (hit) return { track: hit, fallback: false };
+  }
+  return { track: pool.find((x) => x.isDefault) || pool[0], fallback: true };
+}
+
+/** Treść ostrzeżenia o awaryjnym wyborze audio. */
+function fallbackNote(want, track) {
+  const name = track.label || track.lang || track.id;
+  return want
+    ? `Audio: nie znaleziono ścieżki „${want.label || want.lang || want.id}" w manifeście — użyto „${name}".`
+    : `Audio: nie wskazano ścieżki — użyto domyślnej „${name}".`;
 }
 
 /** Rozpoznaje kontener napisów DASH. */

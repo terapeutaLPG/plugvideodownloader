@@ -45,7 +45,7 @@ const childrenOf = (u8, box) => parseBoxes(u8, box.start + box.hdr, box.end);
 const childOf = (u8, box, type) => childrenOf(u8, box).find((b) => b.type === type);
 
 /** Skanuje boksy najwyższego poziomu dużego Bloba czytając tylko nagłówki. */
-async function scanBlobTop(blob) {
+export async function scanBlobTop(blob) {
   const out = [];
   let off = 0;
   while (off + 8 <= blob.size) {
