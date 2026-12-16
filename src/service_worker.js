@@ -522,7 +522,8 @@ async function runQueue() {
   await stateReady;
   await settingsReady;
   if (settings.queuePaused) return;
-  let running = jobs.filter((j) => ACTIVE_STATES.has(j.status)).length;
+  // 'saving' nie zajmuje slotu: sieć już skończyła, a zapis może długo czekać (np. na okno „Zapisz jako").
+  let running = jobs.filter((j) => ACTIVE_STATES.has(j.status) && j.status !== 'saving').length;
   for (const job of jobs) {
     if (running >= settings.parallelJobs) break;
     if (job.status !== 'queued') continue;
@@ -537,6 +538,7 @@ async function runQueue() {
       job.error = String(e && e.message || e);
       log.error('Start zadania nie powiódł się', { id: job.id, err: job.error });
       persistJobs();
+      pushJobsToTab(job.tabId);
     });
   }
   persistJobs();
@@ -548,6 +550,7 @@ async function startJob(job) {
   job.error = null;
   job.progress = { ...job.progress, phase: 'resolving' };
   persistJobs();
+  pushJobsToTab(job.tabId);
   const urls = [job.url, job.video && job.video.url, job.audio && job.audio.url, ...job.subtitles.map((x) => x.url)].filter(Boolean);
   const rid = await addRefererRule(urls, job.referer, 3);
   if (rid) job.ruleIds.push(rid);
@@ -899,6 +902,8 @@ async function onUiMessage(msg, sender) {
       return { streams: publicStreams(tabId), notes: st ? st.notes : [], mse: st ? st.mse : false, jobs: jobsForTab(tabId) };
     }
     case 'download:start': {
+      // Jawne „Pobierz" zdejmuje globalną pauzę — inaczej zadanie wisiałoby „w kolejce" bez końca.
+      if (settings.queuePaused) settings = await updateSettings({ queuePaused: false });
       const created = [];
       for (const req of msg.requests || []) {
         const job = createJob(tabId, req);
