@@ -398,11 +398,30 @@ async function ensureOffscreen() {
   const ctxs = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
   if (!ctxs.length) {
     if (!creatingOffscreen) {
-      creatingOffscreen = chrome.offscreen.createDocument({
-        url: OFFSCREEN_PATH,
-        reasons: ['WORKERS', 'BLOBS'],
-        justification: 'Pobieranie segmentów wideo do OPFS, deszyfrowanie AES-128 i remux ffmpeg.wasm.'
-      }).finally(() => { creatingOffscreen = null; });
+      creatingOffscreen = (async () => {
+        // Chrome/Brave czasem zgłasza „Page failed to load." przy starcie dokumentu (np. tuż po
+        // przeładowaniu wtyczki lub gdy poprzedni dokument jeszcze się zamyka) — ponawiamy.
+        let lastErr;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            await chrome.offscreen.createDocument({
+              url: OFFSCREEN_PATH,
+              reasons: ['WORKERS', 'BLOBS'],
+              justification: 'Pobieranie segmentów wideo do OPFS, deszyfrowanie AES-128 i remux ffmpeg.wasm.'
+            });
+            return;
+          } catch (e) {
+            lastErr = e;
+            const msg = String((e && e.message) || e);
+            // Dokument już istnieje (wyścig) — to nie błąd.
+            if (/single offscreen|already/i.test(msg)) return;
+            log.warn('createDocument nie powiodło się — ponawiam', { attempt: attempt + 1, err: msg });
+            await chrome.offscreen.closeDocument().catch(() => {});
+            await new Promise((res) => setTimeout(res, 300 * (attempt + 1)));
+          }
+        }
+        throw lastErr;
+      })().finally(() => { creatingOffscreen = null; });
     }
     await creatingOffscreen;
   }
