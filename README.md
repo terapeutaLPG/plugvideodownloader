@@ -93,7 +93,7 @@ Plik `.m3u8` z trybu surowego wskazuje zakresy bajtów w sklejonym pliku. Otworz
 - **YouTube** używa protokołu SABR/UMP z podpisanymi, krótkotrwałymi URL-ami, a nie zwykłych manifestów. Przechwycenie zadziała tylko tam, gdzie YouTube wystawia klasyczny HLS (np. część transmisji na żywo).
 - **cda.pl premium.** Ekstraktor czyta dane playera z karty, więc korzysta z Twojej sesji. Materiały premium są dostępne, jeśli Twoje konto ma do nich dostęp i jesteś zalogowany w tej przeglądarce.
 - **Remux ffmpeg.wasm** trzyma plik wyjściowy w pamięci. Dlatego dla strumieni TS powyżej limitu z ustawień (domyślnie 1800 MB) zapisywane są surowe strumienie z `.m3u8` i poleceniem złożenia. DASH i fMP4 tego limitu nie mają, bo składa je własny muxer.
-- **Transmisje na żywo**: pobierane jest okno playlisty dostępne w chwili startu. Nagrywanie ciągłe nie jest obsługiwane.
+- **Playlisty HLS bez `EXT-X-ENDLIST`** (live/EVENT) są nagrywane w pętli w czasie rzeczywistym, aż pojawi się `ENDLIST`, playlista przestanie rosnąć, minie limit czasu albo klikniesz **Zakończ i zapisz** w popupie. Segmentów, które wypadły z okna przed startem, nie da się odzyskać. DASH live: tylko segmenty dostępne w chwili startu.
 - **Zmiana `EXT-X-MAP` w połowie playlisty** (inny init po `DISCONTINUITY`) i **wielookresowy DASH z różnymi initami**: używany jest pierwszy init. Wtrącone reklamy o innych parametrach kodeka mogą zepsuć fragment pliku.
 - Strony, które pobierają media przez WebSocket lub WebRTC albo składają je w Workerze bez fetch/XHR, mogą umknąć hookom. Część z nich i tak wyłapie `webRequest`.
 - `chrome.downloads` zapisuje tylko w katalogu Pobrane (z podfolderami).

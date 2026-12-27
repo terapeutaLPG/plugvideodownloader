@@ -68,7 +68,7 @@ async function fromHls(det, ctx, referer) {
       try {
         const mediaText = await getText(ctx, top.url, referer);
         const media = parseMedia(mediaText, top.url);
-        draft.duration = media.totalDuration || undefined;
+        draft.duration = media.endList ? media.totalDuration || undefined : undefined;
         draft.live = !media.endList;
         if (media.encryption === 'aes-128') draft.encryption = 'aes-128';
         if (media.drm) draft.drm = draft.drm || media.drm;
@@ -84,7 +84,7 @@ async function fromHls(det, ctx, referer) {
     if (!media.segments.length) return null;
     // Playlisty napisów/audio przechwycone osobno nie są pełnoprawnym filmem.
     if (media.container === 'vtt') return null;
-    draft.duration = media.totalDuration || undefined;
+    draft.duration = media.endList ? media.totalDuration || undefined : undefined;
     draft.live = !media.endList;
     draft.encryption = media.encryption === 'aes-128' ? 'aes-128' : null;
     draft.drm = media.drm;

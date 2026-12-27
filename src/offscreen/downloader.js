@@ -80,7 +80,14 @@ export class JobRunner {
      * @type {{source:string,id?:string|null,label?:string|null,lang?:string|null,url?:string|null,fallback:boolean,verified?:boolean|null}|null}
      */
     this.audioInfo = null;
+    /** Zakończ nagrywanie live i złóż to, co jest. */
+    this.stopLive = !!spec.finishOnly;
+    this.liveSeconds = null;
+    this.hosts = new Set();
   }
+
+  /** Przycisk „Zakończ i zapisz". */
+  finish() { this.stopLive = true; }
 
   get signal() { return this.ctl.signal; }
 
@@ -118,7 +125,7 @@ export class JobRunner {
     while (this.samples.length && now - this.samples[0][0] > 5000) this.samples.shift();
     const win = this.samples.length ? Math.max(1000, now - this.samples[0][0]) : 1000;
     const speed = Math.round(this.samples.reduce((s, x) => s + x[1], 0) / (win / 1000));
-    this.bridge.progress({ phase: this.phase, done: this.done, total: this.total, bytes: this.bytes, totalBytes: this.totalBytes || null, speed });
+    this.bridge.progress({ phase: this.phase, done: this.done, total: this.total, bytes: this.bytes, totalBytes: this.totalBytes || null, speed, liveSeconds: this.liveSeconds });
   }
 
   /* ------------------------------ sieć ------------------------------ */
@@ -232,12 +239,11 @@ export class JobRunner {
     if (!isHls(text)) throw new Error(`Niepoprawna playlista ${name}`);
     const m = parseMedia(text, url);
     if (m.drm) throw new Error(`Ścieżka ${name} jest chroniona DRM (${m.drm}) — nie da się jej odszyfrować`);
-    if (!m.endList) this.notes.push(`Ścieżka ${name}: transmisja na żywo — pobrano bieżące okno playlisty.`);
     const first = m.segments[0];
     return {
       name, type, container: type === 'text' ? 'vtt' : m.container,
       init: first && first.map ? { url: first.map.url, byterange: first.map.byterange, key: first.map.key } : null,
-      segments: m.segments, ...extra
+      segments: m.segments, live: !m.endList, url, targetDuration: m.targetDuration, ...extra
     };
   }
 
@@ -337,7 +343,7 @@ export class JobRunner {
   /** Zgłasza service workerowi hosty segmentów (reguła DNR z Refererem). */
   async reportHosts(plan) {
     const hosts = new Set();
-    const add = (u) => { try { hosts.add(new URL(u).hostname); } catch (_) {} };
+    const add = (u) => { try { const h = new URL(u).hostname; if (!this.hosts.has(h)) hosts.add(h); } catch (_) {} };
     for (const t of plan.tracks) {
       if (t.init) add(t.init.url);
       if (t.init && t.init.key && t.init.key.uri) add(t.init.key.uri);
@@ -346,7 +352,9 @@ export class JobRunner {
         if (sg.key && sg.key.uri) add(sg.key.uri);
       }
     }
+    if (!hosts.size) return;
     await this.bridge.request({ type: 'job:hosts', jobId: this.spec.id, hosts: [...hosts] });
+    for (const h of hosts) this.hosts.add(h);
   }
 
   /* ------------------------------ AES-128 ------------------------------ */
@@ -443,6 +451,7 @@ export class JobRunner {
       if (this.refreshing) await this.refreshing;
       try {
         await this.fetchToFile(task);
+        this.refreshes = 0;
         return;
       } catch (e) {
         if (this.signal.aborted) throw abortError();
@@ -484,8 +493,10 @@ export class JobRunner {
         for (const t of fresh.tracks) {
           const old = this.plan.tracks.find((x) => x.name === t.name);
           if (!old) continue;
+          const bySeq = old.live ? new Map(t.segments.map((x) => [x.seq, x])) : null;
+          if (old.live) old.url = t.url;
           old.segments.forEach((sg, i) => {
-            const n = t.segments[i];
+            const n = bySeq ? bySeq.get(sg.seq) : t.segments[i];
             if (n) { sg.url = n.url; sg.key = n.key; sg.byterange = n.byterange; }
           });
           if (old.init && t.init) { old.init.url = t.init.url; old.init.key = t.init.key; }
@@ -501,6 +512,7 @@ export class JobRunner {
 
   /** Pobiera wszystkie segmenty wszystkich ścieżek pulą o zadanej równoległości. */
   async downloadAll() {
+    if (this.plan.tracks.some((t) => t.live)) return this.downloadLive();
     const tasks = [];
     for (const t of this.plan.tracks) {
       t.dir = await jobDir(this.spec.id, t.name);
@@ -538,6 +550,168 @@ export class JobRunner {
     const rej = results.find((r) => r.status === 'rejected');
     if (rej) throw rej.reason;
     this.report('assembling', true);
+  }
+
+  /* ------------------------------ live / EVENT ------------------------------ */
+
+  /**
+   * Playlisty bez EXT-X-ENDLIST (ruchome okno): odświeżamy je w pętli, dokładamy tylko nowe segmenty
+   * i pobieramy je od razu, zanim wypadną z okna. Lista segmentów trafia do OPFS, więc wznowienie
+   * dopisuje do tego, co już jest.
+   */
+  async downloadLive() {
+    const queue = [];
+    const running = new Set();
+    const limit = Math.max(1, Math.min(6, this.settings.concurrency || 4));
+    const startedAt = Date.now();
+    const maxMs = (this.settings.maxRecordHours || 6) * 3600000;
+    let fatal = null;
+
+    for (const t of this.plan.tracks) {
+      t.dir = await jobDir(this.spec.id, t.name);
+      const window = t.segments;
+      const saved = await existingFile(t.dir, 'state.json');
+      const state = saved ? JSON.parse(await saved.text()) : null;
+      t.segments = state ? state.segments : [];
+      if (state && state.init) t.init = state.init;
+      t.seen = new Set(t.segments.map(segId));
+      t.lastSeq = t.segments.length ? t.segments[t.segments.length - 1].seq : null;
+      if (t.init && !(await existingFile(t.dir, 'init'))) queue.push({ track: t, seg: t.init, name: 'init', isInit: true });
+      for (const sg of t.segments) {
+        const f = await existingFile(t.dir, pad(sg.index));
+        if (f) { this.done++; this.bytes += f.size; } else queue.push({ track: t, seg: sg, name: pad(sg.index), isInit: false });
+      }
+      t.stale = 0;
+      t.changedAt = Date.now();
+      this.mergeSegments(t, window, queue);
+    }
+
+    const pump = () => {
+      while (running.size < limit && queue.length && !fatal) {
+        const task = queue.shift();
+        const p = this.downloadTask(task).then(
+          () => { this.done++; this.report('downloading'); },
+          (e) => {
+            if (e.name === 'AbortError') return;
+            // Segment, który wypadł z okna, jest nie do odzyskania — dziura zamiast utraty całości.
+            if (task.isInit) { fatal = e; return; }
+            task.seg.lost = true;
+            this.addNote('Część segmentów przepadła (wypadły z okna playlisty) — w nagraniu są dziury.');
+            this.bridge.log('warn', `Pomijam segment ${task.track.name}/${task.name}`, { err: String(e.message || e) });
+          }
+        ).finally(() => { running.delete(p); pump(); });
+        running.add(p);
+      }
+    };
+
+    const saveState = async () => {
+      const meta = this.plan.tracks.map(({ name, type, container, label, lang }) => ({ name, type, container, label, lang }));
+      await writeFile(await jobDir(this.spec.id), 'live.json', JSON.stringify(meta));
+      for (const t of this.plan.tracks) {
+        await writeFile(t.dir, 'state.json', JSON.stringify({ init: t.init, segments: t.segments }));
+      }
+    };
+
+    const live = () => this.plan.tracks.filter((t) => t.live);
+    while (!this.stopLive && live().length) {
+      this.throwIfAborted();
+      if (fatal) throw fatal;
+      this.total = this.plan.tracks.reduce((s, t) => s + t.segments.length + (t.init ? 1 : 0), 0);
+      this.liveSeconds = Math.round(this.plan.tracks[0].segments.reduce((s, x) => s + x.duration, 0));
+      await saveState();
+      pump();
+      this.report('recording', true);
+      if (Date.now() - startedAt > maxMs) { this.addNote('Osiągnięto limit czasu nagrywania.'); break; }
+
+      const target = Math.max(1, Math.min(...live().map((t) => t.targetDuration || 4)));
+      await this.sleep(target * 1000);
+
+      for (const t of live()) {
+        let m;
+        try {
+          const text = await this.fetchText(t.url);
+          if (!isHls(text)) throw new Error('to nie jest playlista');
+          m = parseMedia(text, t.url);
+          t.stale = 0;
+        } catch (e) {
+          if (this.signal.aborted) throw abortError();
+          if (e instanceof HttpError && (AUTH_STATUSES.has(e.status) || e.status === 404)) {
+            await this.refreshSource(e);
+          } else if (++t.stale > 5) {
+            throw new Error(`Playlista przestała odpowiadać (${e.message}). Wznów albo „Zakończ i zapisz".`);
+          }
+          continue;
+        }
+        const added = this.mergeSegments(t, m.segments, queue);
+        if (added) await saveState();
+        if (added) { t.changedAt = Date.now(); await this.reportHosts({ tracks: [{ segments: m.segments, init: null }] }); }
+        if (m.endList) t.live = false;
+        // Brak ENDLIST i brak nowych segmentów przez długi czas = koniec materiału.
+        else if (Date.now() - t.changedAt > Math.max(60000, (t.targetDuration || 4) * 8000)) {
+          t.live = false;
+          this.addNote('Playlista przestała rosnąć bez #EXT-X-ENDLIST — uznano za zakończoną.');
+        }
+      }
+    }
+
+    this.report('downloading', true);
+    pump();
+    while (running.size) {
+      await Promise.race(running);
+      this.throwIfAborted();
+    }
+    if (fatal) throw fatal;
+    await saveState();
+    for (const t of this.plan.tracks) {
+      const have = [];
+      for (const sg of t.segments) if (await existingFile(t.dir, pad(sg.index))) have.push(sg);
+      if (!have.length) throw new Error(`Nie pobrano żadnego segmentu (${t.name})`);
+      t.segments = have;
+    }
+    this.report('assembling', true);
+  }
+
+  /** Plan z dysku — „Zakończ i zapisz" działa także, gdy link już wygasł. */
+  async savedPlan() {
+    const meta = await existingFile(await jobDir(this.spec.id), 'live.json');
+    if (!meta) return null;
+    const tracks = [];
+    for (const info of JSON.parse(await meta.text())) {
+      const dir = await jobDir(this.spec.id, info.name);
+      const state = JSON.parse(await (await existingFile(dir, 'state.json')).text());
+      const segments = [];
+      for (const sg of state.segments) if (await existingFile(dir, pad(sg.index))) segments.push(sg);
+      if (!segments.length) throw new Error(`Nie pobrano żadnego segmentu (${info.name})`);
+      if (segments.length < state.segments.length) this.addNote('Część segmentów nie została pobrana — w nagraniu są dziury.');
+      tracks.push({ ...info, dir, init: state.init, segments });
+    }
+    return { tracks };
+  }
+
+  /**
+   * Dopisuje do ścieżki segmenty nowsze niż ostatni znany. Zwraca liczbę dodanych.
+   * @param {Track} t
+   * @param {object[]} window segmenty z bieżącej playlisty
+   * @param {object[]} queue
+   */
+  mergeSegments(t, window, queue) {
+    if (!window.length) return 0;
+    let added = 0;
+    // Cała playlista „starsza" niż to, co mamy, a adresy nowe = serwer zaczął numerację od nowa.
+    const restarted = t.lastSeq != null && window[window.length - 1].seq < t.lastSeq && window.every((s) => !t.seen.has(segId(s)));
+    if (restarted) t.lastSeq = null;
+    for (const sg of window) {
+      const id = segId(sg);
+      if (t.seen.has(id) || (t.lastSeq != null && sg.seq <= t.lastSeq)) continue;
+      if (t.lastSeq != null && sg.seq > t.lastSeq + 1) this.addNote('Luka w numeracji segmentów — nie nadążamy za oknem playlisty.');
+      const seg = { ...sg, map: null, index: t.segments.length, discontinuity: sg.discontinuity || (restarted && !added) };
+      t.segments.push(seg);
+      t.seen.add(id);
+      t.lastSeq = sg.seq;
+      queue.push({ track: t, seg, name: pad(seg.index), isInit: false });
+      added++;
+    }
+    return added;
   }
 
   /* ------------------------------ składanie ------------------------------ */
@@ -851,9 +1025,12 @@ export class JobRunner {
    */
   async run() {
     this.report('resolving', true);
-    this.plan = await this.resolvePlan();
-    await this.reportHosts(this.plan);
-    await this.downloadAll();
+    this.plan = this.spec.finishOnly ? await this.savedPlan() : null;
+    if (!this.plan) {
+      this.plan = await this.resolvePlan();
+      await this.reportHosts(this.plan);
+      await this.downloadAll();
+    }
     const outputs = await this.assemble();
     await this.verifyAudio(outputs);
     this.report('ready', true);
@@ -883,6 +1060,12 @@ function fallbackNote(want, track) {
   return want
     ? `Audio: nie znaleziono ścieżki „${want.label || want.lang || want.id}" w manifeście — użyto „${name}".`
     : `Audio: nie wskazano ścieżki — użyto domyślnej „${name}".`;
+}
+
+/** Tożsamość segmentu niezależna od tokenu w query. */
+function segId(s) {
+  const br = s.byterange ? `@${s.byterange.offset}` : '';
+  return `${s.url.split('?')[0]}${br}`;
 }
 
 /** Rozpoznaje kontener napisów DASH. */

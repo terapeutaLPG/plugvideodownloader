@@ -10,7 +10,7 @@ const STATUS_PL = {
   queued: 'w kolejce', running: 'pobieranie', refreshing: 'odświeżanie tokenu', muxing: 'składanie (mux)',
   saving: 'zapisywanie', done: 'gotowe', error: 'błąd', paused: 'wstrzymane', canceled: 'anulowane'
 };
-const PHASE_PL = { resolving: 'analiza playlist', downloading: 'segmenty', assembling: 'sklejanie', muxing: 'mux', ready: 'gotowe', saving: 'zapis' };
+const PHASE_PL = { resolving: 'analiza playlist', recording: 'nagrywanie (na żywo, trwa tyle co materiał)', downloading: 'segmenty', assembling: 'sklejanie', muxing: 'mux', ready: 'gotowe', saving: 'zapis' };
 
 function h(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -48,16 +48,18 @@ function renderJobs(jobs) {
   if (!jobs.length) { box.append(h('div', { class: 'empty', text: 'Kolejka jest pusta.' })); return; }
   for (const j of [...jobs].reverse()) {
     const p = j.progress || {};
-    const pct = pctOf(j);
+    const pct = p.phase === 'recording' ? 0 : pctOf(j);
     const parts = [STATUS_PL[j.status] || j.status];
     if (['running', 'refreshing', 'muxing'].includes(j.status) && p.phase) parts.push(PHASE_PL[p.phase] || p.phase);
     if (p.total) parts.push(`${p.done}/${p.total}`);
+    if (p.liveSeconds) parts.push('nagrane ' + formatDuration(p.liveSeconds));
     if (p.bytes) parts.push(formatBytes(p.bytes) + (p.totalBytes ? ' / ' + formatBytes(p.totalBytes) : ''));
     if (p.speed && j.status === 'running') parts.push(formatBytes(p.speed) + '/s');
     const bar = h('div', { class: 'bar' }, h('i'));
     bar.firstChild.style.width = pct + '%';
     const acts = h('div', { class: 'acts' });
     if (['running', 'queued', 'refreshing'].includes(j.status)) acts.append(h('button', { text: 'Pauza', onclick: () => act('job:pause', j.id) }));
+    if (p.liveSeconds && !['done', 'canceled', 'saving'].includes(j.status)) acts.append(h('button', { text: 'Zakończ i zapisz', onclick: () => act('job:finish', j.id) }));
     if (j.status === 'paused') acts.append(h('button', { text: 'Wznów', onclick: () => act('job:resume', j.id) }));
     if (j.status === 'error') acts.append(h('button', { text: 'Ponów', onclick: () => act('job:retry', j.id) }));
     if (!['done', 'canceled', 'error'].includes(j.status)) acts.append(h('button', { text: 'Anuluj', onclick: () => act('job:cancel', j.id) }));

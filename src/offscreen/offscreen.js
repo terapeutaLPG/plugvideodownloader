@@ -84,6 +84,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       runJob(msg.job, msg.settings);
       sendResponse({ ok: true });
       return false;
+    case 'job:finish': {
+      const r = runners.get(msg.jobId);
+      if (r) r.finish();
+      sendResponse({ ok: !!r });
+      return false;
+    }
     case 'job:pause': {
       const r = runners.get(msg.jobId);
       if (r) r.abort('pause');

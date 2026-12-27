@@ -22,6 +22,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   remux: true,
   /** Powyżej tego rozmiaru (MB) nie uruchamiamy ffmpeg (wyjście trzymane w pamięci) — zapis surowy + .m3u8. */
   remuxMaxMB: 1800,
+  /** Limit czasu nagrywania playlisty bez ENDLIST (godziny). */
+  maxRecordHours: 6,
   /** Maksymalny szacowany rozmiar zadania w MB, 0 = bez limitu. */
   maxJobMB: 0,
   /** Minimalny rozmiar bezpośredniego pliku (kB) — mniejsze to zwykle podglądy/reklamy. */
@@ -55,6 +57,7 @@ export async function updateSettings(patch) {
   next.parallelJobs = Math.max(1, Math.min(4, Number(next.parallelJobs) || 1));
   next.maxRetries = Math.max(0, Math.min(20, Number(next.maxRetries) || 0));
   next.remuxMaxMB = Math.max(50, Number(next.remuxMaxMB) || DEFAULT_SETTINGS.remuxMaxMB);
+  next.maxRecordHours = Math.max(1, Math.min(24, Number(next.maxRecordHours) || 6));
   next.maxJobMB = Math.max(0, Number(next.maxJobMB) || 0);
   next.minSizeKB = Math.max(0, Number(next.minSizeKB) || 0);
   if (!Array.isArray(next.excludedDomains)) next.excludedDomains = [];

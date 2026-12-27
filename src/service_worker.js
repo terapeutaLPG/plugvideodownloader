@@ -471,6 +471,15 @@ function qualityTag(variant) {
   return String(variant.label || '').split('·')[0].trim();
 }
 
+/** Dopisuje SxxEyy z adresu strony, jeśli tytuł go nie zawiera. */
+function withEpisode(title, pageUrl) {
+  const u = String(pageUrl || '').toLowerCase();
+  const m = /s(\d{1,2})[-_]?e(\d{1,3})/.exec(u)
+    || /sezon[-_/]?(\d{1,2}).*?odcinek[-_/]?(\d{1,3})/.exec(u);
+  if (!m || /s\d{1,2}\s?e\d{1,3}|odcinek\s*\d/i.test(title || '')) return title;
+  return `${title} S${m[1].padStart(2, '0')}E${m[2].padStart(2, '0')}`;
+}
+
 /**
  * Tworzy zadanie z żądania UI.
  * @param {number} tabId
@@ -499,7 +508,7 @@ function createJob(tabId, req) {
   const { date, time } = dateParts();
   const host = hostOf(s.pageUrl || st.pageUrl);
   const quality = qualityTag(variant);
-  const base = renderTemplate(settings.filenameTemplate, { title: s.title, quality, date, time, host, id: s.id });
+  const base = renderTemplate(settings.filenameTemplate, { title: withEpisode(s.title, s.pageUrl || st.pageUrl), quality, date, time, host, id: s.id });
   const folder = [sanitizeFilename(settings.rootFolder || 'GrabIt'), settings.subfolderPerDomain ? sanitizeFilename(host) : null].filter(Boolean).join('/');
   const estimatedSize = (variant && variant.size || 0) + (audio && audio.size || 0) || null;
   return {
@@ -582,7 +591,7 @@ function offscreenSpec(job) {
   return {
     id: job.id, kind: job.kind, url: job.url, manifestText: job.manifestText, referer: job.referer,
     video: job.video, audio: job.audio, audioUrl: job.audioUrl || null, subtitles: job.subtitles, ext: job.ext, title: job.title,
-    duration: job.duration, filenameBase: job.filenameBase
+    duration: job.duration, filenameBase: job.filenameBase, finishOnly: !!job.finishOnly
   };
 }
 
@@ -610,6 +619,16 @@ function resumeJob(id) {
   job.error = null;
   persistJobs();
   runQueue();
+}
+
+/** Kończy nagrywanie live i zapisuje to, co pobrano (także dla wstrzymanych i błędnych). @param {string} id */
+async function finishJob(id) {
+  const job = findJob(id);
+  if (!job) return;
+  job.finishOnly = true;
+  if (ACTIVE_STATES.has(job.status)) await toOffscreen({ type: 'job:finish', jobId: id });
+  else resumeJob(id);
+  persistJobs();
 }
 
 /** @param {string} id */
@@ -942,6 +961,7 @@ async function onUiMessage(msg, sender) {
     case 'job:pause': await pauseJob(msg.id); return { ok: true };
     case 'job:resume': resumeJob(msg.id); return { ok: true };
     case 'job:cancel': await cancelJob(msg.id); return { ok: true };
+    case 'job:finish': await finishJob(msg.id); return { ok: true };
     case 'job:retry': resumeJob(msg.id); return { ok: true };
     case 'job:remove': {
       const job = findJob(msg.id);
