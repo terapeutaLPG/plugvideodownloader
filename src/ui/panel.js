@@ -243,7 +243,8 @@
         else if (p.phase === 'muxing' && p.muxRatio != null) pct = Math.round(p.muxRatio * 100);
         else if (p.total > 1) pct = Math.round((p.done / p.total) * 100);
         else if (p.totalBytes) pct = Math.round((p.bytes / p.totalBytes) * 100);
-        const label = `${STATUS_PL[j.status] || j.status}${p.speed && j.status === 'running' ? ` · ${fmtBytes(p.speed)}/s` : ''}${j.error ? ' — ' + j.error : ''}`;
+        if (p.phase === 'recording') pct = 0;
+        const label = `${STATUS_PL[j.status] || j.status}${p.phase === 'recording' && j.status === 'running' ? ` na żywo ${fmtDur(p.liveSeconds || 0)} (przycisk „Zakończ” w popupie)` : ''}${p.speed && j.status === 'running' ? ` · ${fmtBytes(p.speed)}/s` : ''}${j.error ? ' — ' + j.error : ''}`;
         const bar = el('div', { class: 'bar' }, el('i'));
         bar.firstChild.style.width = pct + '%';
         this.jobsEl.append(el('div', { class: 'job ' + j.status }, el('div', { text: `${j.title || ''} — ${label} ${pct ? pct + '%' : ''}` }), bar));
